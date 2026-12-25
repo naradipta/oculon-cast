@@ -10,6 +10,9 @@ work too.
 **It costs nothing to run beyond a Claude plan you already have.** The AI part
 goes through the installed Claude Code. There is no API key and no bill per use.
 
+**[Panduan lengkap dalam bahasa Indonesia](docs/PANDUAN.md)**: installing, a first try with
+the sample recording, every gate with pictures, and what to do when something fails.
+
 *oculus* (eye) + *cast* (screencast).
 
 ```
@@ -32,10 +35,14 @@ Needs Python 3.11+, `ffmpeg`, and
 (Pro is enough).
 
 ```bash
-python -m venv .venv && source .venv/bin/activate
+git clone -b feat/complete-pipeline https://github.com/naradipta/oculon-cast.git
+cd oculon-cast
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e .
 claude auth login
 ```
+
+Try it with the 22-second sample: `ocast run tests/fixtures/kopi.mp4 --app kopi`.
 
 Frames of the recording are sent to Claude. Record with test data, not with real
 customer data.
@@ -75,9 +82,15 @@ The run stops at each gate and prints what to do and how to go on:
 
 1. **Gate A.** Open `gate_a/widgets.html` in a browser, check the names, save the
    file it gives you as `gate_a/widgets.labeled.json`, then `ocast resume <id>`.
+
+   ![Gate A: each widget with its picture, name, role and text](docs/images/gate-a.png)
+
    In a hurry, `ocast resume <id> --accept-proposed` keeps the proposed names.
 2. **Gate B.** Open `gate_b/actions.html`, fix the steps, save as
    `gate_b/actions.json` (or edit that file by hand), then `ocast resume <id>`.
+
+   ![Gate B: a step with the frames before and after, and a red dot where it was tapped](docs/images/gate-b.png)
+
 3. **Gate C.** Write lines in `gate_c/validations.txt`, then `ocast resume <id>`:
 
    ```
@@ -148,6 +161,7 @@ pip install -e ".[dev]" && playwright install chromium
 pytest                # Claude's answers are scripted, so this uses none of your plan
 ```
 
+- [docs/PANDUAN.md](docs/PANDUAN.md): user guide in Indonesian
 - [CLAUDE.md](CLAUDE.md): rules for changing this repository
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): how it works and why
 - [docs/SCHEMAS.md](docs/SCHEMAS.md): the files of a run
