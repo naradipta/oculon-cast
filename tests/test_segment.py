@@ -2,148 +2,174 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PIL import Image
+import pytest
+from PIL import Image, ImageDraw
 
-from oculoncast.segment.change_signal import FrameDiff, compute_change_signal
-from oculoncast.segment.direction import estimate_shift_direction
-from oculoncast.segment.windows import build_windows
+from oculoncast.runstate import create_run, read_json
+from oculoncast.segment import (
+    FfmpegNotFoundError,
+    FrameExtractionError,
+    build_windows,
+    extract_frames,
+    measure_changes,
+    run_segment,
+    scroll_direction,
+    settled_frames,
+)
 
-
-def _diff(magnitude: float, region: tuple[float, float, float, float] | None = (0.0, 0.0, 1.0, 1.0)) -> FrameDiff:
-    return FrameDiff(magnitude=magnitude, region=region)
-
-
-def test_no_change_produces_no_windows():
-    diffs = [_diff(0.0) for _ in range(10)]
-    windows = build_windows(diffs, total_frames=11)
-    assert windows == []
-
-
-def test_single_tap_is_one_discrete_window():
-    # frames 0-4 stable, frame 5 changes, frames 6-9 stable again
-    diffs = [_diff(0.0)] * 4 + [_diff(0.5)] + [_diff(0.0)] * 5
-    windows = build_windows(diffs, total_frames=11)
-
-    assert len(windows) == 1
-    w = windows[0]
-    assert w.type == "discrete"
-    assert w.frame_range == (5, 5)
-    assert w.frame_before == 4
-    assert w.frame_after == 6
-    assert w.diff_region == (0.0, 0.0, 1.0, 1.0)
-    assert w.direction is None
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
-def test_scroll_collapses_to_one_continuous_window():
-    # a long run of changed frames = one scroll, not N fake taps
-    diffs = [_diff(0.0)] * 3 + [_diff(0.4)] * 20 + [_diff(0.0)] * 5
-    windows = build_windows(diffs, total_frames=29)
+@pytest.fixture
+def film(tmp_path):
+    """Build a film from drawing functions, one per frame, and return its windows."""
 
-    assert len(windows) == 1
-    w = windows[0]
-    assert w.type == "continuous"
-    assert w.frame_range == (4, 23)
-    assert w.diff_region is None
+    def build(*drawings):
+        paths = []
+        for index, draw in enumerate(drawings):
+            image = Image.new("RGB", (1280, 800), "white")
+            if draw:
+                draw(ImageDraw.Draw(image))
+            paths.append(tmp_path / f"{index:06d}.png")
+            image.save(paths[-1])
+        return build_windows(paths, measure_changes(paths))
 
-
-def test_brief_noise_gap_does_not_split_one_gesture():
-    # a single unchanged frame inside a gesture (below min_gap_frames=3) must not
-    # fracture it into two windows
-    diffs = [_diff(0.0)] * 3 + [_diff(0.5)] * 3 + [_diff(0.0)] + [_diff(0.5)] * 3 + [_diff(0.0)] * 5
-    windows = build_windows(diffs, total_frames=16)
-
-    assert len(windows) == 1
+    return build
 
 
-def test_two_separate_taps_stay_separate():
-    diffs = (
-        [_diff(0.0)] * 3
-        + [_diff(0.5)] * 2
-        + [_diff(0.0)] * 5  # gap well above min_gap_frames=3
-        + [_diff(0.5)] * 2
-        + [_diff(0.0)] * 3
-    )
-    windows = build_windows(diffs, total_frames=len(diffs) + 1)
-
-    assert len(windows) == 2
-    assert windows[0].index == 0
-    assert windows[1].index == 1
+def box(x0, y0, x1, y1, color="black"):
+    return lambda d: d.rectangle((x0, y0, x1, y1), fill=color)
 
 
-def test_no_visual_change_action_is_not_silently_dropped_by_dedup():
-    # a tap with zero pixel diff (disabled button) simply produces no window --
-    # this test documents that build_windows never fabricates one from nothing,
-    # the caller (action log) is responsible for not assuming 1:1 frame:action.
-    diffs = [_diff(0.0) for _ in range(10)]
-    windows = build_windows(diffs, total_frames=11)
-    assert windows == []
+def lines(offset):
+    """A page of uneven text lines, scrolled by `offset` pixels."""
+
+    def draw(d):
+        for row in range(60):
+            y = row * 47 + (row * row * 13) % 29 - offset
+            d.rectangle((80, y, 200 + (row * 137) % 900, y + 14), fill="black")
+
+    return draw
 
 
-def test_window_never_ends_past_last_frame_when_video_ends_mid_gesture():
-    diffs = [_diff(0.0)] * 3 + [_diff(0.5)] * 5
-    windows = build_windows(diffs, total_frames=9)  # last frame (8) still "changed"
-
-    assert len(windows) == 1
-    assert windows[0].frame_after == 8
+BLANK = None
+PAGE = box(0, 0, 1279, 799, "navy")
 
 
-def test_to_dict_matches_schema_shape():
-    diffs = [_diff(0.0)] * 4 + [_diff(0.5)] + [_diff(0.0)] * 5
-    windows = build_windows(diffs, total_frames=11)
-    payload = windows[0].to_dict()
-
-    assert payload["frame_before"] == "frames/000004.png"
-    assert payload["frame_after"] == "frames/000006.png"
-    assert payload["frame_range"] == [5, 5]
-    assert "direction" not in payload
-    assert payload["diff_region"] == [0.0, 0.0, 1.0, 1.0]
+def test_a_still_recording_has_no_windows(film):
+    assert film(*[BLANK] * 6) == []
 
 
-def test_compute_change_signal_flags_a_real_pixel_change(tmp_path: Path):
-    a = tmp_path / "a.png"
-    b = tmp_path / "b.png"
-    Image.new("RGB", (40, 40), color=(0, 0, 0)).save(a)
-    Image.new("RGB", (40, 40), color=(255, 255, 255)).save(b)
-
-    diffs = compute_change_signal([a, b])
-
-    assert len(diffs) == 1
-    assert diffs[0].magnitude > 0.9
-    assert diffs[0].region == (0.0, 0.0, 1.0, 1.0)
+def test_a_tap_is_bracketed_by_the_still_frames_around_it(film):
+    [window] = film(*[BLANK] * 4, *[PAGE] * 6)
+    assert (window.frame_before, window.frame_after) == (3, 4)
+    assert window.type == "discrete"
+    assert window.diff_region == (0, 0, 1, 1)
 
 
-def test_compute_change_signal_identical_frames_have_zero_magnitude(tmp_path: Path):
-    a = tmp_path / "a.png"
-    b = tmp_path / "b.png"
-    Image.new("RGB", (40, 40), color=(10, 20, 30)).save(a)
-    Image.new("RGB", (40, 40), color=(10, 20, 30)).save(b)
-
-    diffs = compute_change_signal([a, b])
-
-    assert diffs[0].magnitude == 0.0
-    assert diffs[0].region is None
+def test_ticking_a_small_checkbox_is_seen(film):
+    [window] = film(*[BLANK] * 4, *[box(400, 300, 416, 316)] * 5)
+    x0, y0, x1, y1 = window.diff_region
+    assert x0 <= 400 / 1280 and x1 >= 416 / 1280 and y0 <= 300 / 800 and y1 >= 316 / 800
 
 
-def test_estimate_shift_direction_detects_vertical_scroll(tmp_path: Path):
-    width, height = 64, 64
-    before = Image.new("L", (width, height), color=0)
-    for y in range(0, height, 8):
-        for x in range(width):
-            before.putpixel((x, y), 255)
+def test_typing_is_one_discrete_window(film):
+    typed = [box(400, 300, 400 + 9 * n, 312) for n in range(1, 13)]
+    [window] = film(*[BLANK] * 4, *typed, *[typed[-1]] * 5)
+    assert window.type == "discrete"
+    assert (window.frame_before, window.frame_after) == (3, 15)
 
-    # shift the striped pattern down by 8px -- simulates content moving down,
-    # i.e. the user scrolling up through the document
-    after = Image.new("L", (width, height), color=0)
-    for y in range(0, height, 8):
-        for x in range(width):
-            shifted = y + 8
-            if shifted < height:
-                after.putpixel((x, shifted), 255)
 
-    before_path = tmp_path / "before.png"
-    after_path = tmp_path / "after.png"
-    before.save(before_path)
-    after.save(after_path)
+def test_a_blinking_caret_is_not_an_action(film):
+    caret = box(400, 300, 401, 318)
+    assert film(*([BLANK] * 5 + [caret] * 5) * 3) == []
 
-    direction = estimate_shift_direction(before_path, after_path)
-    assert direction == "up"
+
+def test_a_scroll_is_one_continuous_window_with_a_direction(film):
+    scroll = [lines(60 * n) for n in range(1, 11)]
+    [window] = film(*[lines(0)] * 4, *scroll, *[scroll[-1]] * 5)
+    assert window.type == "continuous"
+    assert window.direction == "down"
+
+
+def test_a_slow_page_load_is_not_a_scroll(film):
+    loading = [box(0, 0, 1279, 80 * n, "teal") for n in range(1, 11)]
+    [window] = film(*[BLANK] * 4, *loading, *[loading[-1]] * 5)
+    assert window.type == "discrete"
+    assert window.direction is None
+
+
+def test_a_moving_mouse_pointer_is_not_a_scroll(film):
+    moves = [box(300 + 40 * n, 300, 316 + 40 * n, 324) for n in range(10)]
+    [window] = film(*[moves[0]] * 4, *moves, *[moves[-1]] * 5)
+    assert window.type == "discrete"
+
+
+def test_a_short_pause_does_not_split_a_gesture(film):
+    a, b = box(0, 0, 300, 300), box(0, 0, 600, 600)
+    assert len(film(*[BLANK] * 4, a, a, a, *[b] * 5)) == 1
+
+
+def test_two_taps_stay_apart(film):
+    a, b = box(0, 0, 300, 300), box(0, 0, 600, 600)
+    first, second = film(*[BLANK] * 4, *[a] * 6, *[b] * 6)
+    assert [first.index, second.index] == [0, 1]
+    assert first.frame_after <= second.frame_before
+
+
+def test_a_recording_that_ends_mid_gesture_stays_in_range(film):
+    [window] = film(*[BLANK] * 3, box(0, 0, 300, 300), box(0, 0, 600, 600))
+    assert window.frame_after == 4
+
+
+@pytest.mark.parametrize("before,after,expected", [(0, 90, "down"), (400, 310, "up"), (0, 0, None)])
+def test_scroll_direction(film, tmp_path, before, after, expected):
+    film(lines(before), lines(after))
+    assert scroll_direction(tmp_path / "000000.png", tmp_path / "000001.png") == expected
+
+
+def test_settled_frames_are_the_screens_between_actions():
+    windows = [
+        {"frame_before": "frames/3.png", "frame_after": "frames/5.png"},
+        {"frame_before": "frames/9.png", "frame_after": "frames/12.png"},
+    ]
+    assert settled_frames(windows) == ["frames/3.png", "frames/5.png", "frames/12.png"]
+
+
+def test_a_missing_ffmpeg_is_explained(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", "")
+    with pytest.raises(FfmpegNotFoundError):
+        extract_frames(FIXTURES / "kopi.mp4", tmp_path / "frames", fps=10)
+
+
+def test_a_broken_video_is_an_error(tmp_path):
+    broken = tmp_path / "broken.mp4"
+    broken.write_bytes(b"not a video")
+    with pytest.raises(FrameExtractionError):
+        extract_frames(broken, tmp_path / "frames", fps=10)
+
+
+@pytest.fixture(scope="module", params=["kopi.mp4", "kopi-cursor.mp4"])
+def recording(request, tmp_path_factory):
+    """A real browser recording of 11 known actions, without and with a mouse pointer."""
+    root = tmp_path_factory.mktemp("recording")
+    run_dir, state = create_run(app="kopi", platform="web", video=FIXTURES / request.param, workspace=root)
+    run_segment(run_dir, state)
+    return run_dir, state, read_json(run_dir / "windows.json")
+
+
+def test_every_action_in_a_real_recording_gets_a_window(recording):
+    _, _, payload = recording
+    windows = payload["windows"]
+    # 11 actions, plus the page that loads 0.9 s after the sign-in tap
+    assert len(windows) == 12
+    assert [w["index"] for w in windows if w["type"] == "continuous"] == [7]
+    assert windows[7]["direction"] == "down"
+
+
+def test_only_the_frames_that_are_used_stay_on_disk(recording):
+    run_dir, state, payload = recording
+    used = {w[key] for w in payload["windows"] for key in ("frame_before", "frame_after")}
+    assert {f"frames/{p.name}" for p in (run_dir / "frames").iterdir()} == used
+    assert state.stage == "segmented"
+    assert state.counts == {"frames": payload["total_frames"], "windows": 12}

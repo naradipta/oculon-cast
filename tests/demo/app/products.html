@@ -1,0 +1,17 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Beans - Kopi</title><link rel="stylesheet" href="style.css">
+<header><strong>Kopi</strong><a href="cart.html" data-testid="cart-link">Cart <span class="badge" data-testid="cart-count">0</span></a></header>
+<main><h1>Beans</h1><div id="list"></div></main>
+<script>
+const beans = [['Gayo', 95000], ['Toraja', 110000], ['Kintamani', 105000], ['Flores', 98000], ['Java', 90000], ['Mandheling', 120000], ['Papua', 150000], ['Lampung', 70000], ['Ciwidey', 85000], ['Bajawa', 99000]];
+const cart = JSON.parse(sessionStorage.cart || '[]');
+const count = () => document.querySelector('.badge').textContent = cart.length;
+document.getElementById('list').innerHTML = beans.map(([name, price]) => `<div class="card row"><div><strong>${name}</strong><br>Rp${price.toLocaleString('id-ID')}</div><button data-name="${name}" data-price="${price}" data-testid="add-${name.toLowerCase()}">Add to cart</button></div>`).join('');
+document.getElementById('list').onclick = e => {
+  if (!e.target.dataset.name) return;
+  cart.push([e.target.dataset.name, +e.target.dataset.price]);
+  sessionStorage.cart = JSON.stringify(cart); count();
+  const toast = document.createElement('div'); toast.className = 'toast'; toast.textContent = `${e.target.dataset.name} added`;
+  document.body.append(toast); setTimeout(() => toast.remove(), 6000);
+};
+count();
+</script></html>

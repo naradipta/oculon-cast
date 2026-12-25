@@ -1,123 +1,112 @@
+"""Cluster changes into action windows. One window is one candidate action."""
+
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
 from .. import config
-from .change_signal import FrameDiff
-from .direction import estimate_shift_direction
-
-Region = tuple[float, float, float, float]
+from ..geometry import Region
+from .changes import FrameChange, scroll_direction
 
 
-@dataclass
+@dataclass(frozen=True)
 class Window:
     index: int
-    frame_range: tuple[int, int]
-    type: str  # "discrete" | "continuous"
-    frame_before: int
-    frame_after: int
-    change_magnitude: float
-    diff_region: Region | None = None
-    direction: str | None = None
+    frame_range: tuple[int, int]  # first and last frame that differ from the one before
+    type: str  # "discrete" (tap, type) or "continuous" (scroll, swipe)
+    direction: str | None
+    diff_region: Region
 
-    def to_dict(self, frames_dir_name: str = "frames") -> dict:
-        payload: dict = {
+    @property
+    def frame_before(self) -> int:
+        return self.frame_range[0] - 1
+
+    @property
+    def frame_after(self) -> int:
+        return self.frame_range[1]
+
+    def to_dict(self) -> dict:
+        return {
             "index": self.index,
             "frame_range": list(self.frame_range),
             "type": self.type,
-            "frame_before": f"{frames_dir_name}/{self.frame_before:06d}.png",
-            "frame_after": f"{frames_dir_name}/{self.frame_after:06d}.png",
-            "change_magnitude": round(self.change_magnitude, 4),
+            "direction": self.direction,
+            "frame_before": f"frames/{self.frame_before:06d}.png",
+            "frame_after": f"frames/{self.frame_after:06d}.png",
+            "diff_region": [round(value, 4) for value in self.diff_region],
         }
-        if self.diff_region is not None:
-            payload["diff_region"] = [round(v, 4) for v in self.diff_region]
-        if self.direction is not None:
-            payload["direction"] = self.direction
-        return payload
 
 
-def build_windows(
-    diffs: list[FrameDiff],
-    total_frames: int,
-    *,
-    change_threshold: float = config.SEGMENT_CHANGE_THRESHOLD,
-    min_gap_frames: int = config.SEGMENT_MIN_GAP_FRAMES,
-    continuous_min_frames: int = config.SEGMENT_CONTINUOUS_MIN_FRAMES,
-    frame_paths: list[Path] | None = None,
-) -> list[Window]:
-    """Cluster consecutive changed frames into action windows.
+def build_windows(frames: list[Path], changes: list[FrameChange]) -> list[Window]:
+    """Group changes separated by fewer than SEGMENT_SETTLE_FRAMES still frames.
 
-    `diffs[k]` is the delta between frame k and frame k+1, so a cluster of changed
-    indices [start, end] brackets to frame_before=start-1, frame_after=end+1 -- the
-    stable frames immediately outside the action. A cluster only closes after
-    `min_gap_frames` consecutive unchanged frames, so brief noise inside a gesture
-    doesn't split it into several fake windows.
+    `frame_after` is the last frame that changed: nothing moved after it, so it
+    already shows the settled result.
     """
+    clusters: list[list[int]] = []
+    for index, change in enumerate(changes, start=1):
+        if not change.is_change:
+            continue
+        if clusters and index - clusters[-1][-1] <= config.SEGMENT_SETTLE_FRAMES:
+            clusters[-1].append(index)
+        else:
+            clusters.append([index])
+
     windows: list[Window] = []
-
-    cluster_start: int | None = None
-    last_changed: int | None = None
-    unchanged_run = 0
-    cluster_magnitude = 0.0
-    cluster_regions: list[Region] = []
-
-    def close_cluster() -> None:
-        nonlocal cluster_start, last_changed, cluster_magnitude, cluster_regions
-        assert cluster_start is not None and last_changed is not None
-
-        frame_before = cluster_start - 1
-        frame_after = min(last_changed + 1, total_frames - 1)
-        span = last_changed - cluster_start + 1
-        window_type = "continuous" if span >= continuous_min_frames else "discrete"
-
-        window = Window(
-            index=len(windows),
-            frame_range=(cluster_start, last_changed),
-            type=window_type,
-            frame_before=frame_before,
-            frame_after=frame_after,
-            change_magnitude=cluster_magnitude,
+    for cluster in clusters:
+        region = _union([changes[index - 1].region for index in cluster])
+        if _is_caret(region):
+            continue
+        direction = _dominant_scroll(frames, changes, cluster)
+        windows.append(
+            Window(
+                index=len(windows),
+                frame_range=(cluster[0], cluster[-1]),
+                type="continuous" if direction else "discrete",
+                direction=direction,
+                diff_region=region,
+            )
         )
-        if window_type == "discrete":
-            window.diff_region = _union_region(cluster_regions)
-        elif frame_paths is not None:
-            window.direction = estimate_shift_direction(frame_paths[frame_before], frame_paths[frame_after])
-
-        windows.append(window)
-        cluster_start = None
-        last_changed = None
-        cluster_magnitude = 0.0
-        cluster_regions = []
-
-    for k in range(1, total_frames):
-        diff = diffs[k - 1]
-        changed = diff.magnitude >= change_threshold
-
-        if changed:
-            if cluster_start is None:
-                cluster_start = k
-            last_changed = k
-            unchanged_run = 0
-            cluster_magnitude = max(cluster_magnitude, diff.magnitude)
-            if diff.region is not None:
-                cluster_regions.append(diff.region)
-        elif cluster_start is not None:
-            unchanged_run += 1
-            if unchanged_run >= min_gap_frames:
-                close_cluster()
-
-    if cluster_start is not None:
-        close_cluster()
-
     return windows
 
 
-def _union_region(regions: list[Region]) -> Region | None:
-    if not regions:
+def settled_frames(windows: list[dict]) -> list[str]:
+    """The still screens around the actions.
+
+    Frame k is the screen window k acts on; frame k + 1 is what it led to.
+    """
+    return [windows[0]["frame_before"], *(window["frame_after"] for window in windows)] if windows else []
+
+
+def _dominant_scroll(frames: list[Path], changes: list[FrameChange], cluster: list[int]) -> str | None:
+    """Compare neighbouring frames, because a long scroll leaves no overlap end to end.
+
+    Small changes do not count: typed characters and a moving mouse pointer
+    also match a shifted copy of themselves. Pairs without a direction do not
+    vote, because a scroll eases out in sub-pixel steps.
+    """
+    large = [index for index in cluster if _area(changes[index - 1].region) >= config.SEGMENT_SCROLL_MIN_AREA]
+    if len(large) < config.SEGMENT_SCROLL_MIN_FRAMES:
         return None
-    x0 = min(r[0] for r in regions)
-    y0 = min(r[1] for r in regions)
-    x1 = max(r[2] for r in regions)
-    y1 = max(r[3] for r in regions)
-    return (x0, y0, x1, y1)
+    votes = Counter(scroll_direction(frames[index - 1], frames[index]) for index in large)
+    votes.pop(None, None)
+    if not votes:
+        return None
+    direction, count = votes.most_common(1)[0]
+    enough = count >= config.SEGMENT_SCROLL_MIN_FRAMES and count * 2 > votes.total()
+    return direction if enough else None
+
+
+def _area(region: Region) -> float:
+    return (region[2] - region[0]) * (region[3] - region[1])
+
+
+def _is_caret(region: Region) -> bool:
+    return round((region[2] - region[0]) * config.SEGMENT_THUMB_WIDTH) <= config.SEGMENT_CARET_MAX_WIDTH
+
+
+def _union(regions: list[Region]) -> Region:
+    x0, y0, x1, y1 = zip(*regions)
+    return min(x0), min(y0), max(x1), max(y1)

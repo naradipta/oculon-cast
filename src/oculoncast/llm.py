@@ -1,109 +1,157 @@
+"""The only module that talks to the Claude API.
+
+Every call asks for structured output, so there is one code path for all
+models and no prose to parse. Failures come in two kinds:
+
+- ResponseError: this one answer is unusable. The caller flags the item and moves on.
+- ServiceError: the API itself is unavailable or misconfigured. The stage stops
+  and can be resumed.
+"""
+
 from __future__ import annotations
 
-import time
+import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable, TypeVar
+
+import anthropic
 
 from . import config
+from .runstate import RunState
+
+T = TypeVar("T")
 
 
-class ToolCallError(RuntimeError):
-    """Raised when a forced tool-use call fails after all retries, or the
-    response doesn't contain the expected tool_use block."""
+class ResponseError(RuntimeError):
+    pass
 
 
-@dataclass
+class ServiceError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
 class Usage:
-    input_tokens: int
+    input_tokens: int  # uncached only; the API reports cached tokens separately
+    cache_read_tokens: int
+    cache_write_tokens: int
     output_tokens: int
-    cached_input_tokens: int = 0
 
     @classmethod
-    def from_response(cls, response: Any) -> "Usage":
+    def from_response(cls, response: Any) -> Usage:
         usage = response.usage
         return cls(
-            input_tokens=getattr(usage, "input_tokens", 0),
-            output_tokens=getattr(usage, "output_tokens", 0),
-            cached_input_tokens=getattr(usage, "cache_read_input_tokens", 0) or 0,
+            input_tokens=usage.input_tokens or 0,
+            cache_read_tokens=usage.cache_read_input_tokens or 0,
+            cache_write_tokens=usage.cache_creation_input_tokens or 0,
+            output_tokens=usage.output_tokens or 0,
         )
 
 
-def estimate_cost_usd(model: str, usage: Usage) -> float:
-    rates = config.MODEL_PRICING[model]
-    billable_input = usage.input_tokens - usage.cached_input_tokens
-    cost = (
-        billable_input * rates["input"]
-        + usage.cached_input_tokens * rates["cached_input"]
-        + usage.output_tokens * rates["output"]
+def cost_usd(model: str, usage: Usage) -> float:
+    price = config.MODEL_PRICING[model]
+    return (
+        usage.input_tokens * price.input
+        + usage.cache_read_tokens * price.cache_read
+        + usage.cache_write_tokens * price.cache_write
+        + usage.output_tokens * price.output
     ) / 1_000_000
-    return cost
 
 
-def record_call_cost(state: Any, stage: str, model: str, usage: Usage) -> float:
-    """Accumulate a call's cost and token usage into RunState.cost. Returns the
-    cost in USD for this call so the caller can log/print it if useful."""
-    cost = estimate_cost_usd(model, usage)
-    state.cost["total_usd"] = round(state.cost["total_usd"] + cost, 6)
-    state.cost["by_stage"][stage] = round(state.cost["by_stage"].get(stage, 0.0) + cost, 6)
-    state.cost["tokens"]["input"] += usage.input_tokens
-    state.cost["tokens"]["cached_input"] += usage.cached_input_tokens
-    state.cost["tokens"]["output"] += usage.output_tokens
-    return cost
+class Claude:
+    """Structured questions to Claude, with every attempt billed to the run."""
 
+    ATTEMPTS = 2
 
-def call_tool(
-    client: Any,
-    *,
-    model: str,
-    system: str,
-    image_b64: str,
-    image_media_type: str,
-    tool_schema: dict,
-    tool_name: str,
-    user_text: str | None = None,
-    max_tokens: int = 2048,
-    max_retries: int = config.DISCOVER_MAX_RETRIES,
-) -> tuple[dict, Usage]:
-    """Call `model` with a single image, forcing use of `tool_name`.
+    def __init__(self, client: Any, state: RunState):
+        self._client = client
+        self._state = state
 
-    Retries with exponential backoff on transient API errors. Raises
-    ToolCallError if all retries are exhausted, or if the response comes
-    back without the expected tool_use block (fail loud on schema mismatch,
-    never silently continue).
-    """
-    content: list[dict] = [
-        {
-            "type": "image",
-            "source": {"type": "base64", "media_type": image_media_type, "data": image_b64},
-        }
-    ]
-    if user_text:
-        content.append({"type": "text", "text": user_text})
+    def ask(
+        self,
+        *,
+        stage: str,
+        route: config.ModelRoute,
+        system: str,
+        content: list[dict],
+        schema: dict,
+        parse: Callable[[dict], T],
+    ) -> T:
+        """Send one request and return `parse(output)`.
 
-    last_error: Exception | None = None
-    for attempt in range(max_retries):
-        try:
-            response = client.messages.create(
-                model=model,
-                max_tokens=max_tokens,
-                system=system,
-                tools=[tool_schema],
-                tool_choice={"type": "tool", "name": tool_name},
-                messages=[{"role": "user", "content": content}],
-            )
-        except Exception as exc:  # noqa: BLE001 - anthropic errors, retried generically
-            last_error = exc
-            if attempt < max_retries - 1:
-                time.sleep(2**attempt)
+        `parse` turns the raw output into a domain object and raises
+        ValueError, KeyError or TypeError if it makes no sense.
+        """
+        problem = ""
+        for _ in range(self.ATTEMPTS):
+            response = self._send(route, system, content, schema)
+            self._bill(stage, route.model, response)
+
+            if response.stop_reason == "refusal":
+                raise ResponseError("Claude declined this request (stop_reason: refusal)")
+            if response.stop_reason != "end_turn":
+                problem = f"unfinished output (stop_reason: {response.stop_reason})"
                 continue
-            raise ToolCallError(f"{tool_name} call failed after {max_retries} attempts: {exc}") from exc
+            try:
+                text = [block.text for block in response.content if block.type == "text"][-1]
+                return parse(json.loads(text))
+            except (ValueError, KeyError, TypeError, IndexError) as exc:
+                problem = f"unusable output ({type(exc).__name__}: {exc})"
+        raise ResponseError(f"{problem}, after {self.ATTEMPTS} attempts")
 
-        tool_use = next((block for block in response.content if block.type == "tool_use"), None)
-        if tool_use is None or tool_use.name != tool_name:
-            raise ToolCallError(
-                f"{tool_name} call returned no matching tool_use block (stop_reason={response.stop_reason!r})"
-            )
-        return tool_use.input, Usage.from_response(response)
+    def _send(self, route: config.ModelRoute, system: str, content: list[dict], schema: dict) -> Any:
+        request: dict[str, Any] = {
+            "model": route.model,
+            "max_tokens": route.max_tokens,
+            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+            "messages": [{"role": "user", "content": content}],
+            "output_config": {"effort": route.effort, "format": {"type": "json_schema", "schema": schema}},
+        }
+        try:
+            if route.model in config.REFUSAL_FALLBACK_MODELS:
+                return self._client.beta.messages.create(
+                    **request, betas=[config.REFUSAL_FALLBACK_BETA], fallbacks="default"
+                )
+            return self._client.messages.create(**request)
+        except anthropic.APIError as exc:
+            raise ServiceError(f"Claude API error: {exc}") from exc
+        except TypeError as exc:
+            if "authentication" not in str(exc):
+                raise
+            raise ServiceError(
+                "no Claude credentials found. Run `ant auth login` or set ANTHROPIC_API_KEY"
+            ) from exc
 
-    assert last_error is not None
-    raise ToolCallError(f"{tool_name} call failed after {max_retries} attempts: {last_error}")
+    def _bill(self, stage: str, requested_model: str, response: Any) -> None:
+        served = response.model if response.model in config.MODEL_PRICING else requested_model
+        usage = Usage.from_response(response)
+        self._state.add_cost(
+            stage,
+            cost_usd(served, usage),
+            input_tokens=usage.input_tokens + usage.cache_write_tokens,
+            cached_input_tokens=usage.cache_read_tokens,
+            output_tokens=usage.output_tokens,
+        )
+
+
+def connect() -> Any:
+    """SDK client. Reads credentials from the environment or an `ant auth login` profile."""
+    return anthropic.Anthropic(max_retries=config.API_MAX_RETRIES)
+
+
+def text_block(text: str) -> dict:
+    return {"type": "text", "text": text}
+
+
+def nullable(kind: str, description: str) -> dict:
+    return {"type": [kind, "null"], "description": description}
+
+
+def object_schema(**properties: dict) -> dict:
+    """An object schema in the shape structured outputs require: closed, all keys required."""
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": list(properties),
+        "additionalProperties": False,
+    }

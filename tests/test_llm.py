@@ -1,141 +1,101 @@
 from __future__ import annotations
 
+import anthropic
+import httpx2
 import pytest
 
-from oculoncast import config, llm
-from oculoncast.runstate import RunState
+from conftest import reply
+from oculoncast import config
+from oculoncast.llm import ResponseError, ServiceError, Usage, cost_usd
+
+SCHEMA = {
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+    "additionalProperties": False,
+}
 
 
-class _FakeUsage:
-    def __init__(self, input_tokens=1000, output_tokens=100, cache_read_input_tokens=0):
-        self.input_tokens = input_tokens
-        self.output_tokens = output_tokens
-        self.cache_read_input_tokens = cache_read_input_tokens
+def ask(claude, **overrides):
+    request = {
+        "stage": "ground",
+        "route": config.GROUND,
+        "system": "rules",
+        "content": [{"type": "text", "text": "hi"}],
+        "schema": SCHEMA,
+        "parse": lambda data: data["ok"],
+    }
+    return claude.ask(**{**request, **overrides})
 
 
-class _FakeContentBlock:
-    def __init__(self, type_="tool_use", name="my_tool", input=None):
-        self.type = type_
-        self.name = name
-        self.input = input
+def test_returns_the_parsed_structured_output(make_claude):
+    claude, fake = make_claude([{"ok": True}])
+    assert ask(claude) is True
+    request = fake.requests[0]
+    assert request["model"] == config.GROUND.model
+    assert request["output_config"]["format"] == {"type": "json_schema", "schema": SCHEMA}
+    assert request["output_config"]["effort"] == config.GROUND.effort
+    assert "tool_choice" not in request
 
 
-class _FakeResponse:
-    def __init__(self, content, stop_reason="tool_use", usage=None):
-        self.content = content
-        self.stop_reason = stop_reason
-        self.usage = usage or _FakeUsage()
+def test_system_prompt_is_marked_for_caching(make_claude):
+    claude, fake = make_claude([{"ok": True}])
+    ask(claude)
+    assert fake.requests[0]["system"] == [
+        {"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}
+    ]
 
 
-class _FakeMessages:
-    def __init__(self, items):
-        self._items = list(items)
-        self.calls: list[dict] = []
-
-    def create(self, **kwargs):
-        self.calls.append(kwargs)
-        item = self._items.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        return item
+def test_output_the_parser_rejects_is_asked_for_once_more(make_claude):
+    claude, fake = make_claude([{"nope": 1}, {"ok": True}])
+    assert ask(claude) is True
+    assert len(fake.requests) == 2
 
 
-class _FakeClient:
-    def __init__(self, items):
-        self.messages = _FakeMessages(items)
+def test_gives_up_after_the_second_bad_output(make_claude):
+    claude, _ = make_claude([{"nope": 1}, "not json"])
+    with pytest.raises(ResponseError):
+        ask(claude)
 
 
-def _tool_schema(name="my_tool"):
-    return {"name": name, "description": "d", "input_schema": {"type": "object", "properties": {}}}
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "schema_enforcement_failed"])
+def test_unfinished_output_is_never_parsed(make_claude, stop_reason):
+    claude, _ = make_claude([reply({"ok": True}, stop_reason=stop_reason) for _ in range(2)])
+    with pytest.raises(ResponseError, match=stop_reason):
+        ask(claude)
 
 
-def _call_tool(client, **overrides):
-    kwargs = dict(
-        client=client,
-        model=config.MODEL_DISCOVER,
-        system="system prompt",
-        image_b64="Zm9v",
-        image_media_type="image/png",
-        tool_schema=_tool_schema(),
-        tool_name="my_tool",
-    )
-    kwargs.update(overrides)
-    return llm.call_tool(**kwargs)
+def test_refusal_is_not_retried(make_claude):
+    claude, fake = make_claude([reply("", stop_reason="refusal")])
+    with pytest.raises(ResponseError, match="refusal"):
+        ask(claude)
+    assert len(fake.requests) == 1
 
 
-def test_call_tool_returns_parsed_input_and_usage():
-    response = _FakeResponse([_FakeContentBlock(input={"foo": "bar"})])
-    client = _FakeClient([response])
-
-    result, usage = _call_tool(client)
-
-    assert result == {"foo": "bar"}
-    assert usage.input_tokens == 1000
-    assert usage.output_tokens == 100
+def test_api_errors_abort_the_stage(make_claude):
+    error = anthropic.APIConnectionError(request=httpx2.Request("POST", "http://x"))
+    claude, _ = make_claude([error])
+    with pytest.raises(ServiceError):
+        ask(claude)
 
 
-def test_call_tool_forces_tool_choice_and_schema():
-    response = _FakeResponse([_FakeContentBlock(input={})])
-    client = _FakeClient([response])
-
-    _call_tool(client)
-
-    call = client.messages.calls[0]
-    assert call["tool_choice"] == {"type": "tool", "name": "my_tool"}
-    assert call["tools"] == [_tool_schema()]
+def test_input_tokens_already_exclude_cached_tokens():
+    usage = Usage(input_tokens=100, cache_read_tokens=10_000, cache_write_tokens=2_000, output_tokens=50)
+    price = config.MODEL_PRICING["claude-sonnet-5-6"]
+    expected = (100 * price.input + 10_000 * price.cache_read + 2_000 * price.cache_write + 50 * price.output) / 1e6
+    assert cost_usd("claude-sonnet-5-6", usage) == pytest.approx(expected)
 
 
-def test_call_tool_retries_then_succeeds(monkeypatch):
-    monkeypatch.setattr(llm.time, "sleep", lambda _seconds: None)
-    response = _FakeResponse([_FakeContentBlock(input={"ok": True})])
-    client = _FakeClient([RuntimeError("transient"), response])
-
-    result, _usage = _call_tool(client)
-
-    assert result == {"ok": True}
-    assert len(client.messages.calls) == 2
-
-
-def test_call_tool_raises_after_max_retries(monkeypatch):
-    monkeypatch.setattr(llm.time, "sleep", lambda _seconds: None)
-    client = _FakeClient([RuntimeError("a"), RuntimeError("b"), RuntimeError("c")])
-
-    with pytest.raises(llm.ToolCallError):
-        _call_tool(client, max_retries=3)
-
-    assert len(client.messages.calls) == 3
-
-
-def test_call_tool_raises_when_no_tool_use_block():
-    response = _FakeResponse([_FakeContentBlock(type_="text", name=None, input=None)], stop_reason="end_turn")
-    client = _FakeClient([response])
-
-    with pytest.raises(llm.ToolCallError, match="end_turn"):
-        _call_tool(client)
-
-
-def test_estimate_cost_usd_matches_pricing_math():
-    usage = llm.Usage(input_tokens=1_000_000, output_tokens=1_000_000, cached_input_tokens=0)
-    cost = llm.estimate_cost_usd(config.MODEL_DISCOVER, usage)
-    rates = config.MODEL_PRICING[config.MODEL_DISCOVER]
-    assert cost == pytest.approx(rates["input"] + rates["output"])
-
-
-def test_estimate_cost_usd_discounts_cached_tokens():
-    usage = llm.Usage(input_tokens=1_000_000, output_tokens=0, cached_input_tokens=1_000_000)
-    cost = llm.estimate_cost_usd(config.MODEL_DISCOVER, usage)
-    rates = config.MODEL_PRICING[config.MODEL_DISCOVER]
-    assert cost == pytest.approx(rates["cached_input"])
-
-
-def test_record_call_cost_accumulates_into_run_state():
-    state = RunState(run_id="r", app="demo", platform="web", input_video="input/x.mp4")
-    usage = llm.Usage(input_tokens=1000, output_tokens=100, cached_input_tokens=0)
-
-    cost1 = llm.record_call_cost(state, "discover", config.MODEL_DISCOVER, usage)
-    cost2 = llm.record_call_cost(state, "discover", config.MODEL_DISCOVER, usage)
-
-    assert state.cost["total_usd"] == pytest.approx(cost1 + cost2)
-    assert state.cost["by_stage"]["discover"] == pytest.approx(cost1 + cost2)
+def test_every_attempt_is_billed_to_its_stage(make_claude, state):
+    claude, _ = make_claude([{"nope": 1}, {"ok": True}])
+    ask(claude)
+    one_call = cost_usd(config.GROUND.model, Usage(1000, 0, 0, 100))
+    assert state.cost["by_stage"]["ground"] == pytest.approx(2 * one_call)
+    assert state.cost["total_usd"] == pytest.approx(2 * one_call)
     assert state.cost["tokens"]["input"] == 2000
-    assert state.cost["tokens"]["output"] == 200
+
+
+def test_a_fallback_model_is_billed_at_its_own_rate(make_claude, state):
+    claude, _ = make_claude([reply({"ok": True}, model="claude-haiku-5-5")])
+    ask(claude)
+    assert state.cost["total_usd"] == pytest.approx(cost_usd("claude-haiku-5-5", Usage(1000, 0, 0, 100)))

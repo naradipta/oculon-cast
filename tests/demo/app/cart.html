@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Cart - Kopi</title><link rel="stylesheet" href="style.css">
+<header><strong>Kopi</strong><a href="products.html">Keep shopping</a></header>
+<main><h1>Cart</h1><div id="items"></div><div class="card row"><strong>Total</strong><strong data-testid="total"></strong></div>
+<button data-testid="checkout">Checkout</button></main>
+<div id="modal"></div>
+<script>
+const cart = JSON.parse(sessionStorage.cart || '[]');
+const rp = n => 'Rp' + n.toLocaleString('id-ID');
+document.getElementById('items').innerHTML = cart.map(([n, p]) => `<div class="card row"><span>${n}</span><span>${rp(p)}</span></div>`).join('') || '<p>Your cart is empty.</p>';
+document.querySelector('[data-testid=total]').textContent = rp(cart.reduce((s, [, p]) => s + p, 0));
+document.querySelector('[data-testid=checkout]').onclick = () => {
+  document.getElementById('modal').innerHTML = '<div class="backdrop"><div class="card" role="dialog"><h2>Place this order?</h2><button data-testid="confirm-order">Place order</button></div></div>';
+  document.querySelector('[data-testid=confirm-order]').onclick = () => { sessionStorage.clear(); location.href = 'done.html'; };
+};
+</script></html>

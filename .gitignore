@@ -1,5 +1,5 @@
-runs/
-registry/
+/runs/
+/registry/
 __pycache__/
 *.pyc
 *.egg-info/
@@ -7,3 +7,5 @@ __pycache__/
 .venv/
 .DS_Store
 .superpowers/
+node_modules/
+test-results/
