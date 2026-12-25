@@ -1,0 +1,11 @@
+/runs/
+/registry/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.venv/
+.DS_Store
+.superpowers/
+node_modules/
+test-results/

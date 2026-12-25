@@ -1,0 +1,60 @@
+[
+  {
+    "at": 1.56,
+    "action": "tap",
+    "element_id": "txt_email"
+  },
+  {
+    "at": 2.94,
+    "action": "type",
+    "element_id": "txt_email",
+    "typed_text": "budi@example.com"
+  },
+  {
+    "at": 5.66,
+    "action": "tap",
+    "element_id": "txt_password"
+  },
+  {
+    "at": 7.01,
+    "action": "type",
+    "element_id": "txt_password",
+    "typed_text": "rahasia123"
+  },
+  {
+    "at": 9.16,
+    "action": "tap",
+    "element_id": "chk_remember"
+  },
+  {
+    "at": 10.51,
+    "action": "tap",
+    "element_id": "btn_sign_in"
+  },
+  {
+    "at": 13.05,
+    "action": "scroll",
+    "element_id": null,
+    "direction": "down"
+  },
+  {
+    "at": 15.18,
+    "action": "tap",
+    "element_id": "btn_add_papua"
+  },
+  {
+    "at": 16.53,
+    "action": "tap",
+    "element_id": "lnk_cart"
+  },
+  {
+    "at": 18.21,
+    "action": "tap",
+    "element_id": "btn_checkout"
+  },
+  {
+    "at": 19.55,
+    "action": "tap",
+    "element_id": "btn_confirm_order"
+  }
+]

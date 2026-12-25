@@ -1,0 +1,14 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>Sign in - Kopi</title><link rel="stylesheet" href="style.css">
+<header><strong>Kopi</strong></header>
+<main><h1>Sign in</h1><div class="card" style="max-width:420px">
+<label for="email">Email</label><input id="email" type="email" data-testid="email">
+<label for="password">Password</label><input id="password" type="password" data-testid="password">
+<label><input id="remember" type="checkbox"> Remember me</label>
+<p><button id="signin" data-testid="sign-in">Sign in</button></p></div></main>
+<script>
+document.getElementById('signin').onclick = e => {
+  if (!document.getElementById('email').value || !document.getElementById('password').value) return;
+  e.target.classList.add('busy');
+  setTimeout(() => location.href = 'products.html', 900);
+};
+</script></html>
