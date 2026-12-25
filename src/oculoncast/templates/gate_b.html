@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Check the steps</title>
+<style>
+:root { color-scheme: light dark; --line: light-dark(#d9dce1, #3a3f47); --soft: light-dark(#f5f6f8, #1d2025);
+  --page: light-dark(#fff, #14161a); --text: light-dark(#1b1e23, #e8eaed); --dim: light-dark(#5c636e, #a0a7b2);
+  --accent: light-dark(#1f5fbf, #7fb0ff); --bad: light-dark(#b3261e, #ff8a80); }
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: var(--page); color: var(--text); }
+header { position: sticky; top: 0; z-index: 1; background: var(--page); border-bottom: 1px solid var(--line); padding: 14px 24px; }
+h1 { font-size: 20px; margin: 0 0 4px; }
+h2 { font-size: 17px; margin: 0; }
+p { margin: 4px 0; max-width: 75ch; }
+.dim { color: var(--dim); }
+.bar { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+button { font: inherit; padding: 7px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); color: inherit; cursor: pointer; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--page); }
+#problems { color: var(--bad); }
+main { padding: 16px 24px 60px; display: grid; gap: 10px; }
+details { border: 1px solid var(--line); border-radius: 6px; }
+details.flag { border-color: var(--bad); }
+summary { padding: 10px 14px; cursor: pointer; }
+summary b { font-weight: 600; }
+.body { padding: 0 14px 14px; }
+.frames { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 6px 0 12px; }
+figure { margin: 0; position: relative; }
+figure img { display: block; width: 100%; border: 1px solid var(--line); border-radius: 4px; }
+figcaption { font-size: 13px; color: var(--dim); }
+.mark { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px; border: 3px solid #e5383b; border-radius: 50%; box-shadow: 0 0 0 2px #fff; }
+.fields { display: grid; grid-template-columns: 140px 1fr 1fr 1fr; gap: 10px; }
+label { display: grid; gap: 2px; font-size: 13px; color: var(--dim); }
+label.inline { display: flex; gap: 6px; align-items: center; }
+input, select { font: inherit; width: 100%; padding: 5px 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--page); color: var(--text); }
+input[type=checkbox] { width: auto; }
+input.bad { border-color: var(--bad); outline: 1px solid var(--bad); }
+@media (max-width: 800px) { .frames, .fields { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Check the steps</h1>
+  <p class="dim">The least certain steps come first. Correct what is wrong, tick "Checked", then save the file into this run's <code>gate_b</code> folder and run <code id="command"></code>.</p>
+  <div class="bar">
+    <button class="main" id="save">Save actions.json</button>
+    <label class="inline"><input type="checkbox" id="recorded"> In recorded order</label>
+    <span id="problems" role="status"></span>
+  </div>
+</header>
+<main id="steps"></main>
+<datalist id="elements"></datalist>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+const data = JSON.parse(document.getElementById("data").textContent);
+const byId = id => document.getElementById(id);
+const TARGET = ["tap", "double_tap", "hover", "type", "select"], TEXT = ["type", "select"];
+let changed = false;
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+function field(name, input) { return el("label", {}, name, input); }
+
+byId("command").textContent = `ocast resume ${data.run_id}`;
+byId("elements").append(...data.elements.map(value => el("option", { value })));
+
+function frame(path, caption, point) {
+  const image = el("img", { src: `../${path}`, alt: caption, loading: "lazy" });
+  const box = el("div", { style: "position: relative" }, image);
+  if (point) image.onload = () => {
+    const mark = el("div", { className: "mark" });
+    mark.style.left = `${100 * point[0] / image.naturalWidth}%`;
+    mark.style.top = `${100 * point[1] / image.naturalHeight}%`;
+    box.append(mark);
+  };
+  return el("figure", {}, el("figcaption", { textContent: caption }), box);
+}
+
+function card(raw) {
+  const step = {
+    raw,
+    action: el("select", {}, ...data.actions.map(a => el("option", { value: a, textContent: a, selected: a === raw.action }))),
+    element: el("input", { value: raw.element_id ?? "" }),
+    locator: el("input", { value: raw.locator ?? "", placeholder: "only to override the registry" }),
+    text: el("input", { value: raw.typed_text ?? "", placeholder: "{{NAME}} reads an environment variable" }),
+    checked: el("input", { type: "checkbox", checked: !raw.needs_review }),
+    title: el("summary"),
+  };
+  step.element.setAttribute("list", "elements");
+  for (const input of [step.action, step.element, step.locator, step.text]) input.addEventListener("input", () => { step.checked.checked = true; });
+  const body = el("div", { className: "body" }, el("p", { textContent: raw.reasoning ?? "" }));
+  if (raw.frame_after) body.append(el("div", { className: "frames" },
+    frame(raw.frame_before, `Before, at ${raw.at} s`, raw.point), frame(raw.frame_after, "After")));
+  body.append(el("div", { className: "fields" }, field("Action", step.action), field("Element", step.element),
+    field("Text", step.text), field("Locator", step.locator)));
+  const bar = el("div", { className: "bar" }, el("label", { className: "inline" }, step.checked, "Checked"));
+  for (const id of raw.alternatives ?? []) bar.append(el("button", { textContent: `Use ${id}`, onclick: () => {
+    step.element.value = id; step.checked.checked = true; touch(); } }));
+  bar.append(
+    el("button", { textContent: "Add a step after this", onclick: () => {
+      steps.splice(steps.indexOf(step) + 1, 0, card({ action: "tap", needs_review: false })); render(); touch(); } }),
+    el("button", { textContent: "Delete", onclick: () => { steps.splice(steps.indexOf(step), 1); render(); touch(); } }));
+  body.append(bar);
+  step.node = el("details", { open: raw.needs_review || !((raw.confidence ?? 0) >= data.collapse_from) }, step.title, body);
+  return step;
+}
+
+const steps = data.steps.map(card);
+
+function render() {
+  const rank = s => s.raw.confidence === undefined ? -1 : (s.raw.needs_review ? 0 : 1) + s.raw.confidence;
+  const order = byId("recorded").checked ? steps : [...steps].sort((a, b) => rank(a) - rank(b));
+  byId("steps").replaceChildren(...order.map(s => s.node));
+}
+function check() {
+  let bad = 0, open = 0;
+  steps.forEach((s, i) => {
+    const id = s.element.value.trim(), action = s.action.value;
+    const unknown = id !== "" && !data.elements.includes(id);
+    const missing = TARGET.includes(action) && !id && !s.locator.value.trim() && !(s.raw.point && action !== "select");
+    s.element.classList.toggle("bad", unknown || missing);
+    s.text.disabled = !TEXT.includes(action);
+    s.node.classList.toggle("flag", !s.checked.checked || unknown || missing);
+    s.title.replaceChildren(el("b", { textContent: `${i + 1}. ${action} ${id || s.locator.value}` }),
+      ` ${s.text.disabled ? "" : JSON.stringify(s.text.value)} `, el("span", { className: "dim",
+        textContent: s.raw.confidence === undefined ? "added by you" : `${s.raw.screen}, ${Math.round(100 * s.raw.confidence)}% sure` }));
+    bad += unknown || missing;
+    open += !s.checked.checked;
+  });
+  byId("problems").textContent = [bad && `${bad} without a known element or locator`, open && `${open} not checked yet`].filter(Boolean).join(", ");
+  return bad === 0;
+}
+function touch() { changed = true; check(); }
+
+byId("save").onclick = () => {
+  if (!check()) return;
+  const rows = steps.map(s => ({
+    ...s.raw, action: s.action.value, element_id: s.element.value.trim() || null, locator: s.locator.value.trim() || null,
+    typed_text: TEXT.includes(s.action.value) ? s.text.value : null, needs_review: !s.checked.checked,
+  }));
+  const link = el("a", { href: URL.createObjectURL(new Blob([JSON.stringify(rows, null, 2)], { type: "application/json" })), download: "actions.json" });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  changed = false;
+};
+byId("recorded").onchange = render;
+document.addEventListener("input", event => { if (event.target.id !== "recorded") touch(); });
+window.addEventListener("beforeunload", event => { if (changed) event.preventDefault(); });
+render();
+check();
+</script>
+</body>
+</html>

@@ -10,7 +10,7 @@ document.getElementById('list').onclick = e => {
   if (!e.target.dataset.name) return;
   cart.push([e.target.dataset.name, +e.target.dataset.price]);
   sessionStorage.cart = JSON.stringify(cart); count();
-  const toast = document.createElement('div'); toast.className = 'toast'; toast.textContent = `${e.target.dataset.name} added`;
+  const toast = document.createElement('div'); toast.className = 'toast'; toast.role = 'status'; toast.textContent = `${e.target.dataset.name} added`;
   document.body.append(toast); setTimeout(() => toast.remove(), 6000);
 };
 count();

@@ -1,71 +1,52 @@
-"""The only module that talks to the Claude API.
+"""The only module that talks to Claude: through the installed Claude Code, on the user's own plan.
 
-Every call asks for structured output, so there is one code path for all
-models and no prose to parse. Failures come in two kinds:
+Claude Code only answers questions here. It gets no tools, settings or project
+files, and every answer follows a schema. Failures come in two kinds:
 
 - ResponseError: this one answer is unusable. The caller flags the item and moves on.
-- ServiceError: the API itself is unavailable or misconfigured. The stage stops
+- ServiceError: Claude is not available, or would cost money. The stage stops
   and can be resumed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-from dataclasses import dataclass
+import os
+import subprocess
+import tempfile
+from contextlib import suppress
+from functools import cache
+from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-import anthropic
-
 from . import config
-from .runstate import RunState
+from .runstate import OcastError, RunState, read_json, write_json
 
 T = TypeVar("T")
+_UNUSABLE = (ValueError, KeyError, TypeError, IndexError)
+_PLAN_LOGINS = ("claude.ai", "oauth_token")  # every other way to sign in is billed per use
+_OWN_VARIABLES = ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR")
 
 
-class ResponseError(RuntimeError):
+class ResponseError(OcastError):
     pass
 
 
-class ServiceError(RuntimeError):
+class ServiceError(OcastError):
     pass
-
-
-@dataclass(frozen=True)
-class Usage:
-    input_tokens: int  # uncached only; the API reports cached tokens separately
-    cache_read_tokens: int
-    cache_write_tokens: int
-    output_tokens: int
-
-    @classmethod
-    def from_response(cls, response: Any) -> Usage:
-        usage = response.usage
-        return cls(
-            input_tokens=usage.input_tokens or 0,
-            cache_read_tokens=usage.cache_read_input_tokens or 0,
-            cache_write_tokens=usage.cache_creation_input_tokens or 0,
-            output_tokens=usage.output_tokens or 0,
-        )
-
-
-def cost_usd(model: str, usage: Usage) -> float:
-    price = config.MODEL_PRICING[model]
-    return (
-        usage.input_tokens * price.input
-        + usage.cache_read_tokens * price.cache_read
-        + usage.cache_write_tokens * price.cache_write
-        + usage.output_tokens * price.output
-    ) / 1_000_000
 
 
 class Claude:
-    """Structured questions to Claude, with every attempt billed to the run."""
+    """Questions with a fixed answer format. The same question is never asked twice."""
 
     ATTEMPTS = 2
 
-    def __init__(self, client: Any, state: RunState):
-        self._client = client
+    def __init__(self, state: RunState, folder: Path, send: Callable[[dict], dict] | None = None):
         self._state = state
+        self._folder = folder  # one file per answer; delete the folder to ask again
+        self._send = send or claude_code
+        self._limit_reached = False
 
     def ask(
         self,
@@ -77,66 +58,103 @@ class Claude:
         schema: dict,
         parse: Callable[[dict], T],
     ) -> T:
-        """Send one request and return `parse(output)`.
+        """Ask one question and return `parse(output)`.
 
         `parse` turns the raw output into a domain object and raises
         ValueError, KeyError or TypeError if it makes no sense.
         """
+        question = {
+            "model": route.model, "effort": route.effort, "system": system, "content": content, "schema": schema,
+        }  # fmt: skip
+        answered = self._folder / f"{hashlib.sha256(json.dumps(question).encode()).hexdigest()[:32]}.json"
+        if answered.exists():
+            with suppress(*_UNUSABLE):
+                return parse(read_json(answered))
+
         problem = ""
         for _ in range(self.ATTEMPTS):
-            response = self._send(route, system, content, schema)
-            self._bill(stage, route.model, response)
-
-            if response.stop_reason == "refusal":
-                raise ResponseError("Claude declined this request (stop_reason: refusal)")
-            if response.stop_reason != "end_turn":
-                problem = f"unfinished output (stop_reason: {response.stop_reason})"
+            if self._limit_reached:
+                raise ServiceError("your Claude plan's limit is used up, and going on would use paid credits. "
+                                   "Resume after it resets")  # fmt: skip
+            result = self._send(question)
+            self._limit_reached = result.get("limit_reached", False)
+            self._state.add_usage(stage, result["usage"])
+            if result["stop_reason"] == "refusal":
+                raise ResponseError("Claude declined this question")
+            if "structured_output" not in result:
+                problem = f"no answer in the right format ({result['subtype']})"
                 continue
+            output = result["structured_output"]
             try:
-                text = [block.text for block in response.content if block.type == "text"][-1]
-                return parse(json.loads(text))
-            except (ValueError, KeyError, TypeError, IndexError) as exc:
-                problem = f"unusable output ({type(exc).__name__}: {exc})"
+                parsed = parse(output)
+            except _UNUSABLE as exc:
+                problem = f"unusable answer ({type(exc).__name__}: {exc})"
+                continue
+            write_json(answered, output)
+            return parsed
         raise ResponseError(f"{problem}, after {self.ATTEMPTS} attempts")
 
-    def _send(self, route: config.ModelRoute, system: str, content: list[dict], schema: dict) -> Any:
-        request: dict[str, Any] = {
-            "model": route.model,
-            "max_tokens": route.max_tokens,
-            "system": [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": content}],
-            "output_config": {"effort": route.effort, "format": {"type": "json_schema", "schema": schema}},
-        }
-        try:
-            if route.model in config.REFUSAL_FALLBACK_MODELS:
-                return self._client.beta.messages.create(
-                    **request, betas=[config.REFUSAL_FALLBACK_BETA], fallbacks="default"
-                )
-            return self._client.messages.create(**request)
-        except anthropic.APIError as exc:
-            raise ServiceError(f"Claude API error: {exc}") from exc
-        except TypeError as exc:
-            if "authentication" not in str(exc):
-                raise
-            raise ServiceError(
-                "no Claude credentials found. Run `ant auth login` or set ANTHROPIC_API_KEY"
-            ) from exc
 
-    def _bill(self, stage: str, requested_model: str, response: Any) -> None:
-        served = response.model if response.model in config.MODEL_PRICING else requested_model
-        usage = Usage.from_response(response)
-        self._state.add_cost(
-            stage,
-            cost_usd(served, usage),
-            input_tokens=usage.input_tokens + usage.cache_write_tokens,
-            cached_input_tokens=usage.cache_read_tokens,
-            output_tokens=usage.output_tokens,
+def claude_code(question: dict) -> dict:
+    """One question to the installed Claude Code. Returns its closing `result` message."""
+    _require_plan()
+    message = {"role": "user", "content": question["content"]}
+    with tempfile.TemporaryDirectory() as folder:  # empty, so there is nothing to pick up from a project
+        system = Path(folder) / "system.txt"
+        system.write_text(question["system"], encoding="utf-8")
+        done = _run(
+            "-p", "--safe-mode", "--strict-mcp-config", "--no-session-persistence", "--tools", "",
+            "--model", question["model"], "--effort", question["effort"],
+            "--system-prompt-file", str(system), "--json-schema", json.dumps(question["schema"]),
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+            cwd=folder, input=json.dumps({"type": "user", "message": message, "parent_tool_use_id": None}) + "\n",
+        )  # fmt: skip
+    return read_events(done.stdout, done.stderr)
+
+
+def read_events(stdout: str, stderr: str = "") -> dict:
+    events = [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
+    results = [event for event in events if event.get("type") == "result"]
+    if not results:
+        raise ServiceError(f"Claude Code stopped without an answer: {stderr.strip()[-500:]}")
+    result = results[-1]
+    if result["is_error"] and result["subtype"] == "success" and result["stop_reason"] != "refusal":
+        raise ServiceError(f"Claude Code: {result['result']}")  # signed out, plan limit reached, no connection
+    limits = [event["rate_limit_info"] for event in events if "rate_limit_info" in event]
+    return {**result, "limit_reached": any(map(_credits_are_next, limits))}
+
+
+def _credits_are_next(limit: dict) -> bool:
+    """Whether the next question could be billed. Without paid credits Claude Code itself stops at the limit."""
+    used = max((window["utilization"] for window in limit.get("unifiedWindows", {}).values()), default=0)
+    credits = limit.get("overageStatus", "rejected") != "rejected"
+    return limit.get("isUsingOverage", False) or (credits and used >= config.PLAN_LIMIT_STOP)
+
+
+@cache
+def _require_plan() -> None:
+    """Stop before anything is billed: only a Claude plan is free to use."""
+    try:
+        login = json.loads(_run("auth", "status").stdout)["authMethod"]
+    except (ValueError, KeyError) as exc:
+        raise ServiceError("cannot tell how Claude Code is signed in. Run `claude auth status`") from exc
+    if login == "none":
+        raise ServiceError("Claude Code is not signed in. Run `claude auth login`, or `claude setup-token` on a server")
+    if login not in _PLAN_LOGINS:
+        raise ServiceError(f"Claude Code is signed in with {login}, which is billed per use. Sign in with a Claude plan")
+
+
+def _run(*args: str, **options: Any) -> subprocess.CompletedProcess:
+    # API keys and cloud accounts are left out of the environment, because Claude Code would bill them.
+    env = {k: v for k, v in os.environ.items() if k in _OWN_VARIABLES or not k.startswith(("ANTHROPIC", "CLAUDE"))}
+    try:
+        return subprocess.run(
+            ["claude", *args], env=env, capture_output=True, text=True, timeout=config.CLAUDE_TIMEOUT, **options
         )
-
-
-def connect() -> Any:
-    """SDK client. Reads credentials from the environment or an `ant auth login` profile."""
-    return anthropic.Anthropic(max_retries=config.API_MAX_RETRIES)
+    except FileNotFoundError as exc:
+        raise ServiceError("Claude Code is not installed. See https://code.claude.com/docs/en/setup") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ServiceError(f"Claude Code gave no answer in {config.CLAUDE_TIMEOUT} seconds") from exc
 
 
 def text_block(text: str) -> dict:
@@ -148,7 +166,7 @@ def nullable(kind: str, description: str) -> dict:
 
 
 def object_schema(**properties: dict) -> dict:
-    """An object schema in the shape structured outputs require: closed, all keys required."""
+    """A closed object with every key required, so an answer never has gaps."""
     return {
         "type": "object",
         "properties": properties,

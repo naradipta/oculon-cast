@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
 from PIL import Image, ImageDraw
 
-from oculoncast.runstate import create_run, read_json
+from oculoncast.runstate import OcastError, create_run, read_json
 from oculoncast.segment import (
     FfmpegNotFoundError,
     FrameExtractionError,
@@ -85,6 +86,12 @@ def test_a_blinking_caret_is_not_an_action(film):
     assert film(*([BLANK] * 5 + [caret] * 5) * 3) == []
 
 
+def test_one_digit_that_changes_is_an_action(film):
+    """A quantity from 1 to 2 is as narrow as a caret on the thumbnail."""
+    [window] = film(*[BLANK] * 4, *[box(600, 400, 607, 411)] * 5)
+    assert window.frame_range == (4, 4)
+
+
 def test_a_scroll_is_one_continuous_window_with_a_direction(film):
     scroll = [lines(60 * n) for n in range(1, 11)]
     [window] = film(*[lines(0)] * 4, *scroll, *[scroll[-1]] * 5)
@@ -115,6 +122,28 @@ def test_two_taps_stay_apart(film):
     first, second = film(*[BLANK] * 4, *[a] * 6, *[b] * 6)
     assert [first.index, second.index] == [0, 1]
     assert first.frame_after <= second.frame_before
+
+
+def test_something_that_never_stops_moving_does_not_hide_the_actions(film):
+    """A turning logo keeps the screen from ever being still."""
+
+    def with_logo(n, *others):
+        def draw(d):
+            for other in others:
+                other(d)
+            d.pieslice((80, 100, 130, 150), 36 * n, 36 * n + 180, fill="teal")
+
+        return draw
+
+    a, b = box(300, 300, 500, 340), box(300, 500, 700, 540)
+    first, second = film(*(with_logo(n, *([a] if n >= 15 else []), *([b] if n >= 30 else [])) for n in range(45)))
+    assert (first.frame_range, second.frame_range) == ((15, 15), (30, 30))
+    assert first.diff_region[0] > 0.2  # the logo is no part of the change
+
+
+def test_a_long_scroll_is_still_an_action(film):
+    [window] = film(*[lines(0)] * 4, *[lines(30 * n) for n in range(1, 41)], *[lines(1200)] * 5)
+    assert (window.type, window.frame_range) == ("continuous", (4, 43))
 
 
 def test_a_recording_that_ends_mid_gesture_stays_in_range(film):
@@ -153,9 +182,17 @@ def test_a_broken_video_is_an_error(tmp_path):
 def recording(request, tmp_path_factory):
     """A real browser recording of 11 known actions, without and with a mouse pointer."""
     root = tmp_path_factory.mktemp("recording")
-    run_dir, state = create_run(app="kopi", platform="web", video=FIXTURES / request.param, workspace=root)
+    run_dir, state = create_run(app="kopi", video=FIXTURES / request.param, workspace=root)
     run_segment(run_dir, state)
     return run_dir, state, read_json(run_dir / "windows.json")
+
+
+def test_a_recording_without_any_action_is_an_error(tmp_path):
+    video = tmp_path / "still.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=white:s=320x200:d=1", str(video)], check=True)
+    run_dir, state = create_run(app="kopi", video=video, workspace=tmp_path)
+    with pytest.raises(OcastError, match="no action"):
+        run_segment(run_dir, state)
 
 
 def test_every_action_in_a_real_recording_gets_a_window(recording):
@@ -171,5 +208,4 @@ def test_only_the_frames_that_are_used_stay_on_disk(recording):
     run_dir, state, payload = recording
     used = {w[key] for w in payload["windows"] for key in ("frame_before", "frame_after")}
     assert {f"frames/{p.name}" for p in (run_dir / "frames").iterdir()} == used
-    assert state.stage == "segmented"
     assert state.counts == {"frames": payload["total_frames"], "windows": 12}

@@ -4,12 +4,14 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from ..runstate import OcastError
 
-class FfmpegNotFoundError(RuntimeError):
+
+class FfmpegNotFoundError(OcastError):
     pass
 
 
-class FrameExtractionError(RuntimeError):
+class FrameExtractionError(OcastError):
     pass
 
 

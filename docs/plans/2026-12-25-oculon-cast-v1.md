@@ -1,5 +1,16 @@
 # Oculon Cast v1: Implementation Plan
 
+> **Finished 2026-12-25.** A second review before building changed a few things.
+> Where they differ, `docs/ARCHITECTURE.md` and `docs/SCHEMAS.md` are right.
+>
+> - Dropped: compile stage, registry crawler, CSV, Appium fields, `--platform`,
+>   and `eval run` (`rerun --from ground` then `eval` does the same).
+> - Claude is reached through the installed Claude Code, not the paid API.
+> - Scrolls on one screen need no AI call.
+> - Claude sees a screenshot when it turns a sentence into a check.
+> - Stage names are `uploaded`, `segmented`, `awaiting_labels`, `labeled`,
+>   `awaiting_review`, `awaiting_validation`, `validated`, `done`.
+
 **Goal:** take a screen recording to a runnable Playwright test, through three
 human gates, with every stage resumable from disk.
 

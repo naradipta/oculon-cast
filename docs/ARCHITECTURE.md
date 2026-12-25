@@ -1,287 +1,172 @@
 # Architecture
 
-## Premise
-
-Convert screen recordings into executable UI automation scripts using
-**native multimodal AI only**. All semantic visual work — what is on
-screen, what the user did, which element they touched — is performed by
-Claude vision. No OpenCV, YOLO, or external OCR.
-
-`ffmpeg` and `Pillow` are permitted for keyframe extraction, resizing,
-cropping, and hashing. These are signal processing and image I/O, not
-computer vision.
-
-### Why this constraint is worth keeping
-
-Classical CV pipelines require per-app template libraries, break on
-theme changes, and need retraining or retuning for every redesign. An
-LMM matches on *shape, position, role, and text semantics*, which is
-what makes dynamic elements (changing badge counts, per-user avatars,
-rotating banners) tractable at all. The constraint is the product.
-
----
-
-## Control flow: Python orchestrates, AI answers
-
-Claude is **not** the orchestrator. A deterministic Python pipeline
-drives every run and calls the model at four defined points.
-
-| | AI orchestrates | Python orchestrates (chosen) |
-|---|---|---|
-| Determinism | Same video → different call sequences | Same video → same pipeline |
-| Failure handling | Model decides retries | Explicit retry, backoff, resume |
-| Cost | Unbounded agentic loop | Predictable: N windows × known calls |
-| Debuggability | Reasoning trace | Per-stage artifacts on disk |
-
-Claude-as-orchestrator remains useful for *interactive* debugging
-("why did step 14 fail?"), but never for the production path.
-
----
-
-## Pipeline
+Python runs the stages in a fixed order and asks Claude at four points. Claude
+never decides what happens next, so the same video always takes the same path,
+the number of questions has an upper bound, and every step leaves a file to look at.
 
 ```
-┌────────────────── OFFLINE (once per app version) ──────────────────┐
-│  Source A: Playwright crawler   → elements_manifest.json           │
-│  Source B: Widget discovery + Gate A labeling → same format        │
-│                    ↓                                               │
-│  Registry compiler (Claude describes each element once)            │
-│                    → registry.json  (text descriptions, no images) │
-└────────────────────────────────────────────────────────────────────┘
-
-┌────────────────── PER RUN ─────────────────────────────────────────┐
-│ 1. UPLOAD          video → runs/{run_id}/input/          [no AI]   │
-│ 2. SEGMENT         ffmpeg → change signal → windows      [no AI]   │
-│ 3. DISCOVER        widget candidates (if registry gaps)  [Sonnet]  │
-│    ⏸ GATE A       user labels widgets                             │
-│ 4. CLASSIFY        screen per window                     [Haiku]   │
-│ 5. GROUND          frame pair + cached registry          [Sonnet]  │
-│    5b. ESCALATE    conf < 0.75 → 2-3 candidate crops     [Sonnet]  │
-│ 6. ACTION LOG      actions.json                          [no AI]   │
-│    ⏸ GATE B       user reviews / edits steps                      │
-│ 7. ASSERTIONS      transitions + NL input                [Sonnet]  │
-│    ⏸ GATE C       user writes validations                         │
-│ 8. GENERATE        script emission                       [no AI]   │
-│ 9. REPORT          confidence, flags, cost               [no AI]   │
-└────────────────────────────────────────────────────────────────────┘
+1 upload     copy the video into runs/<id>/                       no AI
+2 segment    frames → changes → action windows                    no AI
+3 discover   which screen is each still frame?                    Haiku
+             what is on the screens nobody named yet?             Sonnet
+  ⏸ GATE A   a person names the new widgets → registry
+5 ground     what did the user do in each window, and to what?    Sonnet
+             doubtful → second look with close-ups                Sonnet
+6 steps      actions.proposed.json                                no AI
+  ⏸ GATE B   a person corrects the steps
+7 checks     from screen changes                                  no AI
+  ⏸ GATE C   from a person's own words                            Sonnet
+8 generate   the .spec.ts                                         no AI
+9 report     what to review                                       no AI
 ```
 
-Five of nine stages involve no AI at all. That ratio is intentional and
-should be defended.
+Classification (stage 4 in older documents) is part of stage 3: a widget search
+only makes sense on a screen that turned out to be unknown.
 
----
+`pipeline.py` holds this order. Each stage is a function that reads files,
+writes new files and returns the name of the stage the run is now in.
 
-## Stage detail
+## Vision by Claude, pixels by ffmpeg and Pillow
 
-### 2. Segmentation — windowing, not dedup
+Everything about *meaning* goes to Claude. There are no template libraries, OCR
+or trained models, because those need work for every app and every redesign.
+Pillow and ffmpeg only answer questions about pixels: did something change,
+where, and did it move.
 
-The most important correction in the design.
+## Segment: windows, not similar-frame removal
 
-Naive "remove similar frames" fails on three real cases:
+Removing similar frames gives 20 scroll steps for one scroll. Instead, changed
+frames that follow each other closely form one **window**: one candidate action.
 
-- **Continuous gestures.** A scroll produces 20+ consecutively
-  different frames representing **one** action. Frame-level dedup keeps
-  all 20 and emits 20 fake scroll steps.
-- **Delayed response.** A tap whose visual effect arrives 800ms later
-  (network round trip) — the changed frame pair no longer brackets the
-  tap, so the action is attributed to the wrong moment.
-- **No visual change.** A disabled button, a rejected validation. Dedup
-  deletes the frame outright and the action vanishes from the script.
+- A change is a count of changed pixels in a 320x200 thumbnail, not an average
+  over the frame. One typed character is enough.
+- A change smaller than a digit, measured on the full-size frame, is a blinking caret or the
+  end of a progress bar.
+- A small part of the screen that keeps changing for seconds is an animation, such as a
+  turning logo, and is left out. Otherwise the screen is never still, and all actions
+  on that page melt into one window.
+- A window is a scroll only if neighbouring frames match a shifted copy of each
+  other. Duration says nothing: a page that loads slowly is not a scroll.
 
-Correct algorithm:
+Known gap: a tap that changes nothing on screen, on a disabled button for
+example, leaves no window. Insert it at Gate B.
 
-```
-frames → per-frame change signal (ffmpeg scene filter / frame delta)
-       → cluster consecutive changed frames into ACTION WINDOWS
-       → per window emit (frame_before_window, frame_after_settle)
-       → classify window: discrete (tap/type) vs continuous (scroll/swipe)
-```
+## Discover and Gate A
 
-One window = one candidate action = one grounding call. Continuous
-windows collapse to a single scroll action with a direction, never
-per-frame deltas.
+Haiku looks at every still frame and picks a known screen, or `UNKNOWN`. Sonnet
+sees only the unknown ones and lists their widgets with a name, role, text,
+description and box. A person confirms the names in one offline HTML page. The
+result goes into `registry/<app>/registry.json`, shared by all recordings of the
+app, so a second recording asks only about what is new.
 
-### 3. Widget discovery + Gate A
+Dialogs, menus and toasts are **overlays** of a screen, not screens.
 
-Runs only when the registry lacks coverage for screens seen in the
-video. This is what makes **uninstrumented recording sources** viable —
-real mobile devices, manual QA sessions, user bug reports, third-party
-apps.
+A page can hold still before it is complete: fields without labels, then the
+labels. If a new screen has a field without any text, the next still frame of it is
+listed once more and replaces the first list, even if Haiku does not recognize it.
 
-```
-1. Sample distinct screens from the segmented video
-2. Claude enumerates interactive candidates per screen
-   → bbox, role, visible text, proposed element_id, dynamic? guess
-3. Crop each candidate from the frame (Pillow)
-4. Emit gate_a/widgets.html — crops embedded as base64, no server
-5. USER: confirm/rename element_id, fix role, tick dynamic_content,
-   paste real locator if known
-6. Import → elements_manifest.json → compile_registry()
-```
+A long page looks different further down. When Haiku does not recognize it but Sonnet
+does, the screen's description grows by what Sonnet saw, so it is recognized from then
+on. Sonnet is told what is listed already and adds only what is new.
 
-Design principles:
+An empty locator is fine. For a recorded third-party app nobody has one.
 
-- **AI proposes, human certifies.** The user edits defaults rather than
-  authoring from scratch — ~10 minutes for 40 widgets, not an hour.
-- **Show the crop next to the row.** A plain CSV cannot, which is why
-  the HTML page exists. CSV remains available for bulk edits.
-- **Empty `locator` is legitimate.** For real-device recordings the
-  user often has no selector. The generator then falls back to
-  text/coordinate matching and flags the step. Do not fabricate
-  selectors.
-- **Incremental.** Only unknown widgets appear. A second video of the
-  same app skips Gate A entirely.
+## Ground
 
-### 4. Screen classification
+One call per window: the frame before, the frame after, where the change was,
+what the previous step was, and the screen's widgets as text in the cached
+system prompt. Text is enough to recognize "orange button, bottom right,
+Checkout", costs less than pictures, and does not confuse similar widgets.
 
-One frame against a short list of known screens — an easy,
-high-frequency task, so it routes to Haiku. Its output selects the
-registry subset (~15 elements instead of ~200) for the grounding call.
+- A scroll on the same screen needs no call. Its direction was measured.
+- `none` is an allowed answer: a slow response makes a second window without a
+  second action.
+- An answer is **doubtful** if the confidence is under 0.75, there is no
+  element, or the point lies outside the area where that element is known to be.
+  The last test does not rely on the model's opinion of itself. Doubtful answers
+  get one second look with close-ups of at most 3 candidates. Still doubtful:
+  `needs_review`. After the second look the position only counts among widgets that
+  look the same, because a list that grows moves everything below it.
+- Some widgets appear only after the screen was listed, such as "Remove" after
+  "Add". Then the answer has no element, but its text, and the step gets a guessed
+  locator of its own for a person to confirm.
+- An unusable answer flags that step and the run goes on. If Claude cannot be
+  reached, the run stops, and `resume` tries again.
 
-Must support **screen + overlay** states. Modals and toasts are not
-screens; treating them as such tanks apparent accuracy.
+Frames are letterboxed to 1280x800 before they are sent, and `FrameGeometry`
+converts the answer back to pixels of the recording. Without this they would be
+resized on the way and all positions would drift.
 
-Screen *transitions* are also the highest-value free signal in the
-pipeline: `cart → checkout` after step 12 auto-proposes a navigation
-assertion.
+## Gate B
 
-### 5. Grounding
+The AI's steps stay untouched in `actions.proposed.json`. The person's version
+goes to `actions.reviewed.json`. The difference is the accuracy, which
+`ocast eval` prints without any AI call. Because the review stays valid, a new
+prompt or model can be scored at once: `rerun --from ground`, then `eval`.
 
-The core call. Inputs: the before/after frame pair (letterboxed to
-1280×800) plus the screen's registry subset as **cached text** in the
-system prompt. Output via forced tool use: action type, `element_id`,
-coordinates, confidence, runner-up candidates.
+## Checks
 
-**Why text descriptions instead of reference images at runtime.** An
-LMM does not need reference pixels to recognise "pill-shaped orange
-button labelled Checkout, bottom-right" — the description *is* the
-template. ~50 text tokens per element versus hundreds of visual tokens
-per crop, and unlike images the text is a stable prefix that prompt
-caching amortises across every call in the video.
+A test without checks passes on a broken app. Two sources:
 
-**Coordinate determinism.** Frames are letterboxed client-side with
-uniform scaling; `FrameGeometry` records scale and padding so returned
-coordinates invert exactly to native device pixels. Skipping
-client-side resizing lets the API downscale silently and every
-coordinate drifts.
+- **Screen changes.** A step that opened a screen or a dialog must do so again.
+  The check is the page's path if known, else its heading, else a text that no
+  other screen shows. If only an icon is special to that screen, the test asks a person
+  to write the check. Texts that change between visits and logos are not used.
+- **A person's sentences.** Claude sees the sentence *and* the screenshot after
+  the step, so 150000 becomes `Rp150.000` if the app writes it that way. The
+  value always comes from the sentence, even if the screen shows another one.
 
-**Dynamic elements** are matched on invariants — container shape,
-normalised `expected_region` plus tolerance, and role — never on pixel
-content.
+There are seven check types and no free-form code. If a sentence fits no widget,
+ocast asks and names the closest ones.
 
-### 5b. Escalation
+## Generate
 
-Fires only below 0.75 confidence or on `UNKNOWN`. Attaches the actual
-reference crops of the **top 2-3 candidates only**. This is the sole
-runtime path that spends visual tokens on reference images.
+Pure Python: the same input gives the same file. Locators, best first:
 
-Sending the whole image dataset every call is both expensive *and* less
-accurate — more candidates in context means more confusion between
-visually similar elements.
+1. the step's own locator (Gate B)
+2. the registry's locator (Gate A)
+3. label or text, from what is visible → `REVIEW`
+4. position on the screen → `REVIEW`
 
-### 6. Action log — the intermediate representation
+For 3 (`locators.py`): a picture shows the text of a widget, not its HTML. What looks
+like a button may be a link, and a title plain text. So the text decides, and the role
+only tells apart widgets with the same text. White space around the text is allowed,
+because Playwright compares patterns with the raw HTML. Lookalikes get `.nth()`, numbers in
+changing texts become a pattern, and a link may have a counter after its name.
+Scrolls produce no code, since Playwright scrolls to what it needs. Hidden input
+becomes `{{PASSWORD}}` and is read from the environment; if it is not set, the
+test stops and says so.
 
-`actions.json` is a durable, reviewable, editable artifact between
-understanding and code generation.
+## Talking to Claude
 
-Why it must exist: grounding is approximate by design. A human can
-correct the log in minutes, and regenerating scripts from a corrected
-log is free. Regenerating from video after every fix is not. It is also
-the only place low-confidence steps can be flagged before they become
-silent bugs in a test suite.
+`llm.py` is the only module that does. It runs the installed Claude Code once per
+question (`claude -p`), on the user's own plan, so there is no key and no bill.
 
-Gate B corrections double as the evaluation dataset — every user edit
-is a labelled ground-truth disagreement.
+- Claude Code gets no tools, no settings and an empty folder. It answers one
+  question in a fixed JSON schema and exits.
+- Nothing may be billed. Before the first question the sign-in is checked: only a
+  Claude plan passes. API keys and cloud accounts are taken out of the
+  environment, because `claude -p` would prefer them. If the plan's limit is used
+  up and paid credits take over, the run stops.
+- Schemas are fixed. Ids are checked in Python, with one retry.
+- Answers are stored in `cache/`, keyed by the whole question.
+- `run.json` counts the questions and tokens. They are free, but the plan has
+  limits.
 
-### 7. Assertions
+A local model was considered. One that reads screenshots well needs more memory
+than the 8 GB server this is meant for.
 
-A recording yields **actions**. A *test* needs **assertions**, or the
-output is a click macro that passes while the app is broken.
+## Limits
 
-Two sources:
-
-- **Auto-proposed from screen transitions** — free, and usually the
-  most valuable assertions in the script.
-- **Natural language from the user** (Gate C), parsed into a
-  **closed assertion vocabulary**: `visible`, `not_visible`,
-  `text_equals`, `text_contains`, `url_matches`, `count_equals`,
-  `enabled`.
-
-Free-form assertion code generation produces uncompilable output; a
-constrained enum plus a tool schema always produces valid results. When
-a widget reference cannot be resolved against the registry, return a
-clarification request listing nearby candidates — never invent an
-`element_id`.
-
-### 8. Generation
-
-Deterministic emission from `actions.json` + assertions.
-
-Rules:
-
-- **Semantic locators first.** Coordinates only when no handle exists,
-  and always flagged `needs_review` in the output.
-- **Scroll-until-visible**, never pixel deltas — magnitude inferred
-  from keyframes is approximate.
-- **Masked input → `{{PARAM}}` placeholders.** Passwords and
-  autocorrected text are partially unrecoverable from frames.
-  Parameterised tests are better practice regardless.
-
----
-
-## Interface: CLI-first, files as gates
-
-The three gates pause the pipeline and wait for human input. A web app
-makes that pretty; a run folder makes it work — the folder **is** the
-state machine, so runs are resumable, diffable, and git-committable.
-
-The one place pure CLI fails is widget labeling: you cannot label 40 UI
-elements from a CSV without seeing them. Solved with a standalone HTML
-file, crops embedded as base64 — no server, no framework.
-
-Phase 2 wraps the same core functions in FastAPI + Next.js. Gates
-become web forms; the run folder becomes object storage plus a `runs`
-table. Nothing in the pipeline changes.
-
-The trigger for Phase 2 is non-technical users: as long as the users
-are engineers, CLI is *better*, not merely faster to build.
-
----
-
-## Cost model
-
-Rates (per million tokens): Sonnet 4.6 $3 / $15, Haiku 4.5 $1 / $5.
-Prompt caching cuts cached input by 90%; batch processing 50%.
-
-A 1280×800 frame ≈ 1,365 input tokens.
-
-| Call | Model | Cost / call |
-|---|---|---|
-| Screen classification | Haiku 4.5 | ~$0.002 |
-| Action grounding | Sonnet 4.6 | ~$0.011 |
-| Escalation (~15% of steps) | Sonnet 4.6 | ~$0.009 |
-| Widget description (offline) | Sonnet 4.6 | ~$0.003 |
-
-**≈ $0.40 per 3-minute recording** (~28-30 action windows).
-
-Action-window segmentation is the reason this is affordable: ~30 calls
-rather than ~80 raw keyframe pairs.
-
----
-
-## Known limitations
-
-1. **Same-model verification.** The crop verification pass uses the
-   same model that grounded — correlated errors. Accepted for v1.
-2. **Registry drift.** App redesigns silently stale the registry.
-   Monitor `UNKNOWN` and low-confidence rates; a spike means
-   re-capture.
-3. **Grounding is approximate by design.** Anthropic documents
-   coordinate output as approximate. The verification loop and the
-   semantic-locator preference exist to absorb this.
-4. **Information lost in keyframes is unrecoverable.** Masked typed
-   text, sub-frame tap ripples, imprecise scroll magnitude. Handled by
-   convention at generation time, not recovered.
-5. **No measured baseline accuracy.** Everything above is designed
-   reasoning, not measurement. The eval harness is the gate on all
-   optimization work.
+1. **Accuracy is measured on one demo app and three public practice apps**
+   ([numbers](ROADMAP.md)). Your app may be denser.
+2. Registries age. After a redesign, many `UNKNOWN` screens and doubtful steps
+   mean: name the widgets again.
+3. What the video does not show is lost: hidden text, taps without effect.
+4. A video or animation on more than a quarter of the screen hides the actions made
+   while it plays.
+5. A position on the screen is only right if the recording shows nothing but the page, at
+   its real size. On a Mac with a Retina display a recording has twice as many pixels, so
+   give icon buttons a real locator.
+6. A widget that appears only after scrolling has no known position, so the
+   position test does not apply to it.

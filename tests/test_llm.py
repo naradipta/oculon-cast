@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-import anthropic
-import httpx2
+import json
+import sys
+from pathlib import Path
+
 import pytest
 
-from conftest import reply
-from oculoncast import config
-from oculoncast.llm import ResponseError, ServiceError, Usage, cost_usd
+from conftest import NO_ANSWER, reply
+from oculoncast import config, llm
+from oculoncast.llm import Claude, ResponseError, ServiceError, claude_code
 
 SCHEMA = {
     "type": "object",
@@ -14,10 +16,14 @@ SCHEMA = {
     "required": ["ok"],
     "additionalProperties": False,
 }
+QUESTION = {
+    "model": "claude-sonnet-5-6", "effort": "medium", "system": "rules",
+    "content": [{"type": "text", "text": "hi"}], "schema": SCHEMA,
+}  # fmt: skip
 
 
 def ask(claude, **overrides):
-    request = {
+    question = {
         "stage": "ground",
         "route": config.GROUND,
         "system": "rules",
@@ -25,77 +31,160 @@ def ask(claude, **overrides):
         "schema": SCHEMA,
         "parse": lambda data: data["ok"],
     }
-    return claude.ask(**{**request, **overrides})
+    return claude.ask(**{**question, **overrides})
 
 
-def test_returns_the_parsed_structured_output(make_claude):
+def test_returns_the_parsed_output(make_claude):
     claude, fake = make_claude([{"ok": True}])
     assert ask(claude) is True
-    request = fake.requests[0]
-    assert request["model"] == config.GROUND.model
-    assert request["output_config"]["format"] == {"type": "json_schema", "schema": SCHEMA}
-    assert request["output_config"]["effort"] == config.GROUND.effort
-    assert "tool_choice" not in request
-
-
-def test_system_prompt_is_marked_for_caching(make_claude):
-    claude, fake = make_claude([{"ok": True}])
-    ask(claude)
-    assert fake.requests[0]["system"] == [
-        {"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}
-    ]
+    assert fake.questions == [QUESTION]
 
 
 def test_output_the_parser_rejects_is_asked_for_once_more(make_claude):
     claude, fake = make_claude([{"nope": 1}, {"ok": True}])
     assert ask(claude) is True
-    assert len(fake.requests) == 2
+    assert len(fake.questions) == 2
 
 
-def test_gives_up_after_the_second_bad_output(make_claude):
-    claude, _ = make_claude([{"nope": 1}, "not json"])
-    with pytest.raises(ResponseError):
-        ask(claude)
-
-
-@pytest.mark.parametrize("stop_reason", ["max_tokens", "schema_enforcement_failed"])
-def test_unfinished_output_is_never_parsed(make_claude, stop_reason):
-    claude, _ = make_claude([reply({"ok": True}, stop_reason=stop_reason) for _ in range(2)])
-    with pytest.raises(ResponseError, match=stop_reason):
+def test_gives_up_after_the_second_bad_answer(make_claude):
+    claude, _ = make_claude([{"nope": 1}, NO_ANSWER])
+    with pytest.raises(ResponseError, match="error_max_structured_output_retries"):
         ask(claude)
 
 
 def test_refusal_is_not_retried(make_claude):
-    claude, fake = make_claude([reply("", stop_reason="refusal")])
-    with pytest.raises(ResponseError, match="refusal"):
+    claude, fake = make_claude([reply(stop_reason="refusal")])
+    with pytest.raises(ResponseError, match="declined"):
         ask(claude)
-    assert len(fake.requests) == 1
+    assert len(fake.questions) == 1
 
 
-def test_api_errors_abort_the_stage(make_claude):
-    error = anthropic.APIConnectionError(request=httpx2.Request("POST", "http://x"))
-    claude, _ = make_claude([error])
-    with pytest.raises(ServiceError):
-        ask(claude)
-
-
-def test_input_tokens_already_exclude_cached_tokens():
-    usage = Usage(input_tokens=100, cache_read_tokens=10_000, cache_write_tokens=2_000, output_tokens=50)
-    price = config.MODEL_PRICING["claude-sonnet-5-6"]
-    expected = (100 * price.input + 10_000 * price.cache_read + 2_000 * price.cache_write + 50 * price.output) / 1e6
-    assert cost_usd("claude-sonnet-5-6", usage) == pytest.approx(expected)
-
-
-def test_every_attempt_is_billed_to_its_stage(make_claude, state):
+def test_every_attempt_counts_for_its_stage(make_claude, state):
     claude, _ = make_claude([{"nope": 1}, {"ok": True}])
     ask(claude)
-    one_call = cost_usd(config.GROUND.model, Usage(1000, 0, 0, 100))
-    assert state.cost["by_stage"]["ground"] == pytest.approx(2 * one_call)
-    assert state.cost["total_usd"] == pytest.approx(2 * one_call)
-    assert state.cost["tokens"]["input"] == 2000
+    assert state.usage == {"questions": {"ground": 2}, "input_tokens": 2000, "output_tokens": 200}
 
 
-def test_a_fallback_model_is_billed_at_its_own_rate(make_claude, state):
-    claude, _ = make_claude([reply({"ok": True}, model="claude-haiku-5-5")])
-    ask(claude)
-    assert state.cost["total_usd"] == pytest.approx(cost_usd("claude-haiku-5-5", Usage(1000, 0, 0, 100)))
+def test_the_same_question_is_never_asked_twice(make_claude, state):
+    claude, fake = make_claude([{"ok": True}, {"ok": False}])
+    assert ask(claude) is True
+    assert ask(claude) is True
+    assert (len(fake.questions), state.usage["questions"]) == (1, {"ground": 1})
+    assert ask(claude, system="other rules") is False
+
+
+def test_an_unusable_answer_is_not_kept(make_claude):
+    claude, fake = make_claude([{"nope": 1}, {"nope": 1}, {"ok": True}])
+    with pytest.raises(ResponseError):
+        ask(claude)
+    assert ask(claude) is True
+
+
+# --- The installed Claude Code, replaced by a program that notes how it was called ---
+
+PROGRAM = """\
+#!{python}
+import json, os, pathlib, sys
+here, args = pathlib.Path(__file__).parent, sys.argv[1:]
+if args == ["auth", "status"]:
+    print(json.dumps({{"authMethod": (here / "login").read_text()}}))
+    sys.exit()
+call = {{"args": args, "stdin": json.loads(sys.stdin.read()), "env": dict(os.environ), "files": os.listdir()}}
+call["system"] = pathlib.Path(args[args.index("--system-prompt-file") + 1]).read_text()
+(here / "call.json").write_text(json.dumps(call))
+print((here / "output").read_text())
+"""
+ALLOWED = {"type": "rate_limit_event", "rate_limit_info": {"status": "allowed", "isUsingOverage": False}}
+
+
+@pytest.fixture
+def installed(tmp_path, monkeypatch):
+    """Puts the stand-in on the PATH. Returns a function that sets the login and the output."""
+    program = tmp_path / "claude"
+    program.write_text(PROGRAM.format(python=sys.executable))
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    llm._require_plan.cache_clear()
+
+    def setup(*events: dict, login: str = "claude.ai") -> Path:
+        (tmp_path / "login").write_text(login)
+        (tmp_path / "output").write_text("\n".join(map(json.dumps, events)))
+        return tmp_path / "call.json"
+
+    yield setup
+    llm._require_plan.cache_clear()
+
+
+def test_claude_code_gets_the_question_and_nothing_else(installed, monkeypatch):
+    call = installed({"type": "system", "subtype": "init"}, ALLOWED, reply({"ok": True}))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "plan")
+    assert claude_code(QUESTION)["structured_output"] == {"ok": True}
+
+    seen = json.loads(call.read_text())
+    options = dict(zip(seen["args"], seen["args"][1:]))
+    assert (options["--model"], options["--effort"]) == ("claude-sonnet-5-6", "medium")
+    assert json.loads(options["--json-schema"]) == SCHEMA
+    assert options["--tools"] == "" and "--safe-mode" in options
+    assert seen["system"] == "rules"
+    assert seen["stdin"]["message"] == {"role": "user", "content": QUESTION["content"]}
+    assert seen["files"] == ["system.txt"]
+    assert seen["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "plan"
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK"])
+def test_what_would_be_billed_never_reaches_claude_code(installed, monkeypatch, name):
+    call = installed(reply({"ok": True}))
+    monkeypatch.setenv(name, "1")
+    claude_code(QUESTION)
+    assert name not in json.loads(call.read_text())["env"]
+
+
+@pytest.mark.parametrize(
+    "login,problem", [("none", "not signed in"), ("api_key", "billed per use"), ("console", "billed per use")]
+)
+def test_without_a_plan_nothing_is_asked(installed, login, problem):
+    call = installed(reply({"ok": True}), login=login)
+    with pytest.raises(ServiceError, match=problem):
+        claude_code(QUESTION)
+    assert not call.exists()
+
+
+@pytest.mark.parametrize(
+    "limit,stops",
+    [
+        ({"isUsingOverage": True}, True),
+        ({"overageStatus": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.99}}}, True),
+        ({"overageStatus": "allowed", "unifiedWindows": {"five_hour": {"utilization": 0.5}}}, False),
+        ({"overageStatus": "rejected", "unifiedWindows": {"five_hour": {"utilization": 0.99}}}, False),
+    ],
+)
+def test_stops_before_paid_credits_take_over_but_keeps_the_answer(installed, state, tmp_path, limit, stops):
+    installed({"type": "rate_limit_event", "rate_limit_info": limit}, reply({"ok": True}))
+    claude = Claude(state, tmp_path / "cache")
+    assert ask(claude) is True
+    if stops:
+        with pytest.raises(ServiceError, match="paid credits"):
+            ask(claude, system="other rules")
+    else:
+        assert ask(claude, system="other rules") is True
+    assert ask(claude) is True  # answered already, so it is always there
+
+
+def test_what_claude_code_reports_is_passed_on(installed):
+    limit = "You've hit your session limit"
+    installed(reply(is_error=True, stop_reason="stop_sequence", terminal_reason="api_error", result=limit))
+    with pytest.raises(ServiceError, match=limit):
+        claude_code(QUESTION)
+
+
+def test_no_output_at_all_is_an_error(installed):
+    installed()
+    with pytest.raises(ServiceError, match="without an answer"):
+        claude_code(QUESTION)
+
+
+def test_a_missing_claude_code_is_named(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    llm._require_plan.cache_clear()
+    with pytest.raises(ServiceError, match="not installed"):
+        claude_code(QUESTION)

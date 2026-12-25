@@ -4,13 +4,13 @@ import json
 
 import pytest
 
-from oculoncast.runstate import RunState, archive, create_run, list_runs, slugify
+from oculoncast.runstate import OcastError, RunState, archive, create_run, list_runs, slugify
 
 
 def make_run(tmp_path, name="Checkout Flow.mp4", **kwargs):
     video = tmp_path / name
     video.write_bytes(b"video")
-    return video, *create_run(app="myshop", platform="web", video=video, workspace=tmp_path, **kwargs)
+    return video, *create_run(app="myshop", video=video, workspace=tmp_path, **kwargs)
 
 
 def test_the_original_recording_is_left_where_it_was(tmp_path):
@@ -35,27 +35,8 @@ def test_two_runs_in_the_same_second_get_different_folders(tmp_path):
 def test_app_names_cannot_escape_the_registry_folder(tmp_path):
     video = tmp_path / "a.mp4"
     video.write_bytes(b"")
-    with pytest.raises(ValueError, match="app name"):
-        create_run(app="../../etc", platform="web", video=video, workspace=tmp_path)
-
-
-def test_failure_keeps_the_stage_so_it_can_be_retried(tmp_path):
-    _, run_dir, state = make_run(tmp_path)
-    state.stage = "segmented"
-    state.fail(run_dir, "discover", "network down")
-    loaded = RunState.load(run_dir)
-    assert loaded.stage == "segmented"
-    assert loaded.error == {"stage": "discover", "message": "network down"}
-
-
-def test_finishing_a_stage_clears_the_error(tmp_path):
-    _, run_dir, state = make_run(tmp_path)
-    state.fail(run_dir, "segment", "boom")
-    state.finish(run_dir, "segment", "segmented")
-    loaded = RunState.load(run_dir)
-    assert loaded.error is None
-    assert loaded.stage == "segmented"
-    assert loaded.stages_completed == ["upload", "segment"]
+    with pytest.raises(OcastError, match="app name"):
+        create_run(app="../../etc", video=video, workspace=tmp_path)
 
 
 def test_saving_updates_the_timestamp(tmp_path):
@@ -82,3 +63,10 @@ def test_archive_of_a_missing_file_does_nothing(tmp_path):
 @pytest.mark.parametrize("raw,expected", [("Checkout Flow", "checkout-flow"), ("a__b", "a-b"), ("***", "run")])
 def test_slugify(raw, expected):
     assert slugify(raw) == expected
+
+
+def test_a_run_that_cannot_be_read_is_named(tmp_path):
+    _, run_dir, _ = make_run(tmp_path)
+    (run_dir / "run.json").write_text('{"platform": "web"}')
+    with pytest.raises(OcastError, match=run_dir.name):
+        RunState.load(run_dir)

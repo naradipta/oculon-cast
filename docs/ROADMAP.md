@@ -1,131 +1,78 @@
 # Roadmap
 
-Last updated: 2026-08-02
+Last updated: 2026-12-26
 
----
+## Known so far
 
-## Component status
+Real Claude, no corrections at Gate A or B. The three public apps ran from start to
+finish with the current code on 2026-12-26. The demo's answers are from the evening
+before; only its test was generated again.
 
-| Component | Location | Status | Notes |
-|---|---|---|---|
-| Grounding client | `legacy/visual_grounding_client.py` | Prototype | `FrameGeometry`, letterboxing, forced tool use, crop verification. **Port, don't rewrite.** |
-| Element registry | `legacy/element_registry.py` | Prototype | Offline compiler, cached-text grounding, image escalation |
-| Registry capture (web) | `legacy/registry_capture.py` | Prototype | Playwright crawler, selector heuristic, manifest emission |
-| CLI + run state machine | `oculoncast/cli.py`, `runstate.py` | Not started | Blocks everything else |
-| Segmentation | `oculoncast/segment/` | Not started | **Next build.** No AI, no dependencies. |
-| Widget discovery + Gate A | `oculoncast/discover/` | Not started | Includes standalone `widgets.html` |
-| Screen classifier | `oculoncast/ground/` | Not started | Input format ready (`screens_manifest.json`) |
-| Assertions | `oculoncast/assertions/` | Not started | Closed vocabulary + NL parsing |
-| Generator | `oculoncast/generate/` | Not started | Target language undecided — see Open Decisions |
-| Eval harness | `eval/` | Not started | Gates all optimization work |
-| Registry capture (mobile) | — | Backlog | Appium `getPageSource()` XML → bounds + accessibility IDs |
-| Web UI (Phase 2) | `web/` | Backlog | Trigger: non-technical QA users |
-
----
-
-## Build order
-
-1. **CLI skeleton + run state machine.** Every other stage plugs into
-   it. `ocast run`, `ocast resume`, `ocast status`, run folder layout,
-   `run.json` read/write, cost logging.
-2. **Segmentation.** No AI, no upstream dependencies, and the stage
-   where the original plan diverged most from what production needs
-   (windowing, not frame dedup). Produces `windows.json`.
-3. **Widget discovery + Gate A.** Includes the standalone
-   `widgets.html` labeling page. This is what unlocks uninstrumented
-   recording sources.
-4. **Port grounding + registry prototypes** into `ground/` and
-   `registry/`, wired to the state machine. Add the screen classifier.
-5. **Gate B review page** (`actions.html`), worst-confidence-first.
-6. **Assertions** (auto-transition + Gate C NL parsing).
-7. **Generator** for the chosen target language.
-8. **Eval harness.**
-
----
-
-## Deferred: token optimization
-
-**Do not implement until baseline grounding accuracy is measured.**
-Each of these trades some accuracy for cost, and there is currently no
-number to trade against.
-
-| # | Stage | Optimization | Est. saving | Risk |
+| | Demo | Sauce Demo | TodoMVC | Toolshop |
 |---|---|---|---|---|
-| 1 | Ground | Send 1 full before-frame + **diff-region crop** instead of 2 full frames (`diff_region` already recorded in `windows.json`) | ~40% of grounding | Low |
-| 2 | Classify | **Perceptual hash fast-path** (pHash/dHash), Claude only on ambiguity | ~85% of classify | Low |
-| 3 | Ground | **Haiku-first cascade**, escalate to Sonnet below 0.85 | ~30-40% of grounding | Medium |
-| 4 | Classify | **State-machine locality** — skip classify unless change magnitude is navigation-sized | ~50% of remaining | Low |
-| 5 | Ground | Grounding cache keyed on `(screen_id, diff_region_hash)` | High on repeat flows | Low |
-| 6 | Discover | pHash-dedupe screens before widget discovery | ~60% of discovery | Low |
-| 7 | Ground | Reduce canvas 1280×800 → 960×600 | ~44% of image tokens | **High** |
-| 8 | All | 1-hour cache TTL for long runs | Marginal | Low |
+| Actions found | 12 of 12 | 17 of 19 | 11 of 12 | 8 of 8 |
+| Wrong actions | 0 | 0 | 0 | 0 |
+| Steps marked for review | 0 | 3 | 2 | 2 |
+| Questions to Claude | about 33 | 75 | 41 | 52 |
+| Minutes, three at a time | 2 (alone) | 6.5 | 2.7 | 5.5 |
+| Test on the real app | passes | passes | passes | passes after 2 locators by hand |
 
-Projected combined effect: **~$0.39 → ~$0.13** per 3-minute video
-(≈65% reduction) with 1-4, without any new model dependency.
+- The demo's count includes one late page load that is rightly no action.
+- The 3 missed actions are taps on a field right before typing in it. They look like a
+  moving pointer, and the test works without them.
+- Toolshop needed a locator for the "+" button, which is an icon, and for a step label
+  that looks like "1 CART" but is written "Cart".
+- Only the demo test was tried on broken versions of the app: wrong total, failed
+  order, dialog that does not open. It fails on each for the right reason.
+- The recordings were made by a script with calm pauses. A person's recording is harder.
 
-### On the trained-classifier question
+## Next: a real app
 
-A deep-learning screen classifier was considered and **rejected**:
+These are practice apps. Record a flow you know by heart in your own app, 10 to 15
+actions, correct the steps at Gate B, then run `ocast eval`. Every reviewed run after
+that adds to the number.
 
-- Requires labeled training data per app, regenerated every redesign —
-  the exact cold-start problem this architecture avoids.
-- Breaks the native-multimodal-only constraint and adds model
-  artifacts, inference dependencies, and versioning burden.
-- Overkill: screens of one app are structurally near-identical. This is
-  matching against ~10 known references, not open-world recognition.
+## After the number is known
 
-**Perceptual hashing achieves the same result** at zero token cost and
-zero training, and stays within the DSP exemption alongside ffmpeg.
+These trade accuracy for a smaller share of the plan's limits, so do not start
+before there is accuracy to compare with.
 
-Item 7 (canvas reduction) is the one to treat as high risk — it
-directly degrades small-element discrimination, which is the project's
-core success metric.
+| Idea | Saves | Risk |
+|---|---|---|
+| Send one full frame plus a crop of what changed, instead of two frames | about 40% of grounding | low |
+| Compare frames by hash, and ask Haiku only about new ones | a third of the questions | low |
+| Ground with Haiku first, Sonnet if in doubt | about a third of grounding | medium |
+| Smaller canvas than 1280x800 | 40% of image tokens | **high**: small widgets get lost |
 
----
+A trained screen classifier was rejected: it needs labelled data for every app
+and every redesign, which is the problem this project avoids.
 
-## Open decisions
+## Not in v1
 
-### 1. First target output: Playwright or Appium?
+| | Comes back when |
+|---|---|
+| Appium output, mobile recordings | someone needs a mobile test. Add an emitter next to `generate.py` and a locator field. |
+| Registry crawler | probably never. An app you can crawl is an app you can record with Playwright codegen. |
+| Web UI | people who do not use a terminal need the gates |
+| Drag, long press, several tabs | a real recording needs them |
 
-Affects generator design and which locator field is primary. Both are
-recorded in the registry; only the emitter differs.
+## Decided
 
-### 2. Recording source
+- **2026-12-25** Playwright (TypeScript) is the first output.
+- **2026-12-25** Haiku 5.5 classifies, Sonnet 5.6 does the rest.
+- **2026-12-25** Free to run: Claude Code on the user's plan, no paid API.
+- **2026-12-25** Meant to run on a server with 8 GB of memory.
 
-Instrumented browser vs. external mobile / manual QA recordings.
+## Open
 
-Gate A (widget labeling) is what makes uninstrumented sources viable,
-which resolves the original concern that the video pipeline might be
-redundant. But it remains worth confirming: if every target flow can be
-recorded via Playwright codegen or trace files, actions are captured
-exactly with zero AI inference, and much of stages 2-6 is unnecessary
-for those flows.
-
-The video pipeline earns its complexity for: real mobile devices,
-manual QA sessions, user-submitted bug reports, third-party apps,
-legacy recording archives.
-
-### 3. Trademark
-
-"Oculon" is in use by several unrelated software companies (market
-intelligence, financial planning, cybersecurity). None in UI test
-automation, and the compound "Oculon Cast" is distinctive enough for
-internal or open-source use. A proper class-42 search is required
-before any commercial release.
-
----
-
-## Success metric
-
-**Element-ID grounding accuracy**, measured by the eval harness.
-
-Everything downstream depends on it — screen classification quality,
-assertion resolution, and generated-script reliability all sit on top
-of correctly identifying which element was acted upon.
-
-Method: one short recording of a known flow, 10-15 hand-labeled
-keyframe pairs, run through the pipeline, compare against ground truth.
-Gate B corrections from real runs extend the dataset for free.
-
-Until this number exists, all cost and accuracy claims in this
-repository are **designed reasoning, not measurement**.
+1. **Where do recordings come from?** If every flow can be recorded with
+   Playwright codegen, that is exact and free, and this project is not needed
+   for it. It earns its place on QA sessions, bug report videos, third-party
+   apps and old recordings.
+2. **Will `claude -p` stay part of the plan?** Anthropic announced a separate
+   monthly credit for it in 2026 and then
+   [paused that](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).
+   If it returns, ocast stops before paid credits are used, but runs per month
+   would be limited.
+3. **Trademark.** Several unrelated software companies use "Oculon". Fine for
+   internal or open-source use. Do a class 42 search before selling anything.

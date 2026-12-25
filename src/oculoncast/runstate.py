@@ -10,27 +10,28 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-PLATFORMS = ("web", "mobile")
 _APP_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 
 
-def _no_cost() -> dict[str, Any]:
-    return {"total_usd": 0.0, "by_stage": {}, "tokens": {"input": 0, "cached_input": 0, "output": 0}}
+class OcastError(RuntimeError):
+    """A problem the user can fix. Shown as a message, without a traceback."""
+
+
+def _no_usage() -> dict[str, Any]:
+    return {"questions": {}, "input_tokens": 0, "output_tokens": 0}
 
 
 @dataclass
 class RunState:
     run_id: str
     app: str
-    platform: str
     input_video: str
     start_url: str | None = None
     stage: str = "uploaded"  # the last thing that finished, or the gate that is waiting
-    error: dict[str, str] | None = None
+    error: str | None = None  # why the next stage failed; `resume` tries it again
     created_at: str = field(default_factory=lambda: utc_now())
     updated_at: str = field(default_factory=lambda: utc_now())
-    stages_completed: list[str] = field(default_factory=lambda: ["upload"])
-    cost: dict[str, Any] = field(default_factory=_no_cost)
+    usage: dict[str, Any] = field(default_factory=_no_usage)
     counts: dict[str, int] = field(default_factory=dict)
 
     def save(self, run_dir: Path) -> None:
@@ -39,30 +40,18 @@ class RunState:
 
     @classmethod
     def load(cls, run_dir: Path) -> RunState:
-        return cls(**read_json(run_dir / "run.json"))
+        try:
+            return cls(**read_json(run_dir / "run.json"))
+        except (ValueError, TypeError) as exc:
+            raise OcastError(f"{run_dir.name}: run.json is damaged or from another version ({exc})") from exc
 
-    def finish(self, run_dir: Path, name: str, stage: str) -> None:
-        if name not in self.stages_completed:
-            self.stages_completed.append(name)
-        self.stage = stage
-        self.error = None
-        self.save(run_dir)
-
-    def fail(self, run_dir: Path, name: str, message: str) -> None:
-        """Record a failure without losing the position, so `resume` retries it."""
-        self.error = {"stage": name, "message": message}
-        self.save(run_dir)
-
-    def add_cost(
-        self, stage: str, usd: float, *, input_tokens: int, cached_input_tokens: int, output_tokens: int
-    ) -> None:
-        self.cost["total_usd"] = round(self.cost["total_usd"] + usd, 6)
-        by_stage = self.cost["by_stage"]
-        by_stage[stage] = round(by_stage.get(stage, 0.0) + usd, 6)
-        tokens = self.cost["tokens"]
-        tokens["input"] += input_tokens
-        tokens["cached_input"] += cached_input_tokens
-        tokens["output"] += output_tokens
+    def add_usage(self, stage: str, usage: dict[str, Any]) -> None:
+        """Nothing is billed, but every question counts toward the limits of the Claude plan."""
+        self.usage["questions"][stage] = self.usage["questions"].get(stage, 0) + 1
+        self.usage["input_tokens"] += sum(
+            usage[kind] for kind in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+        )
+        self.usage["output_tokens"] += usage["output_tokens"]
 
 
 def utc_now() -> str:
@@ -98,13 +87,11 @@ def slugify(text: str) -> str:
 
 def check_app_name(app: str) -> str:
     if not _APP_NAME.fullmatch(app):
-        raise ValueError(f"invalid app name {app!r}: use letters, digits, '-' and '_'")
+        raise OcastError(f"invalid app name {app!r}: use letters, digits, '-' and '_'")
     return app
 
 
-def create_run(
-    *, app: str, platform: str, video: Path, workspace: Path, start_url: str | None = None
-) -> tuple[Path, RunState]:
+def create_run(*, app: str, video: Path, workspace: Path, start_url: str | None = None) -> tuple[Path, RunState]:
     check_app_name(app)
     base_id = f"{datetime.now(timezone.utc):%Y-%m-%d_%H%M%S}_{slugify(video.stem)}"
     run_id, suffix = base_id, 1
@@ -114,9 +101,7 @@ def create_run(
 
     (run_dir / "input").mkdir(parents=True)
     shutil.copy2(video, run_dir / "input" / video.name)
-    state = RunState(
-        run_id=run_id, app=app, platform=platform, input_video=f"input/{video.name}", start_url=start_url
-    )
+    state = RunState(run_id=run_id, app=app, input_video=f"input/{video.name}", start_url=start_url)
     state.save(run_dir)
     return run_dir, state
 

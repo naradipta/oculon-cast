@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "description": "Runs the generated test against the demo app",
+  "devDependencies": { "@playwright/test": "1.66.0" }
+}

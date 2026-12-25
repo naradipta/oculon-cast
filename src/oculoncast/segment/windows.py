@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,8 +58,6 @@ def build_windows(frames: list[Path], changes: list[FrameChange]) -> list[Window
     windows: list[Window] = []
     for cluster in clusters:
         region = _union([changes[index - 1].region for index in cluster])
-        if _is_caret(region):
-            continue
         direction = _dominant_scroll(frames, changes, cluster)
         windows.append(
             Window(
@@ -90,7 +89,8 @@ def _dominant_scroll(frames: list[Path], changes: list[FrameChange], cluster: li
     large = [index for index in cluster if _area(changes[index - 1].region) >= config.SEGMENT_SCROLL_MIN_AREA]
     if len(large) < config.SEGMENT_SCROLL_MIN_FRAMES:
         return None
-    votes = Counter(scroll_direction(frames[index - 1], frames[index]) for index in large)
+    with ThreadPoolExecutor() as pool:
+        votes = Counter(pool.map(lambda index: scroll_direction(frames[index - 1], frames[index]), large))
     votes.pop(None, None)
     if not votes:
         return None
@@ -101,10 +101,6 @@ def _dominant_scroll(frames: list[Path], changes: list[FrameChange], cluster: li
 
 def _area(region: Region) -> float:
     return (region[2] - region[0]) * (region[3] - region[1])
-
-
-def _is_caret(region: Region) -> bool:
-    return round((region[2] - region[0]) * config.SEGMENT_THUMB_WIDTH) <= config.SEGMENT_CARET_MAX_WIDTH
 
 
 def _union(regions: list[Region]) -> Region:
