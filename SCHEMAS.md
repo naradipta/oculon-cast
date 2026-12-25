@@ -29,8 +29,12 @@ mutate a previous stage's artifact — always write a new file.
 
 **Stage values:**
 `uploaded` → `segmented` → `discovering` → `awaiting_labels` →
-`classified` → `grounded` → `awaiting_review` → `awaiting_validation` →
-`generating` → `done` (plus `failed`).
+`labels_imported` → `classified` → `grounded` → `awaiting_review` →
+`awaiting_validation` → `generating` → `done` (plus `failed`).
+
+`labels_imported` is set by `ocast resume` once Gate A labels have been
+merged into `registry/{app}/elements_manifest.json`. It sits between the
+human gate and screen classification (not yet implemented).
 
 ---
 
@@ -79,7 +83,7 @@ Same format from both sources.
   {
     "element_id": "btn_checkout",
     "screen": "cart",
-    "reference_image": "gate_a/crops/btn_checkout.png",
+    "reference_image": "crops/btn_checkout.png",
     "expected_region": [0.62, 0.88, 0.98, 0.97],
     "region_tolerance": 0.05,
     "dynamic_content": false,
